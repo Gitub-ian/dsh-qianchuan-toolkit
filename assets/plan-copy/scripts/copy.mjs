@@ -205,8 +205,12 @@ async function cmdDelete() {
   await openList(page, aavid);
   const hit = (await searchPlan(page, planId)) !== 'miss';
   if (!hit) throw new Error('未唯一命中，拒绝删除');
+  // 用户 2026-11-26：搜索到删除之间停 1.5s，等页面完全加载，规避加载中删错
+  await sleep(1500);
+  const guard = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const trs=[...document.querySelectorAll("tbody tr")].filter(r=>{const t=c(r.innerText); return t.includes("ID：") && t.includes("每日预算") && !t.includes("素材ID")}); if(trs.length!==1) return "rows="+trs.length; return c(trs[0].innerText).includes(' + JSON.stringify(planId) + ') ? "ok" : "other-row:"+c(trs[0].innerText).slice(0,60) })()');
+  if (guard !== 'ok') throw new Error('删除前校验失败：' + guard);
   mark('unique-hit');
-  const clicked = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const tr=[...document.querySelectorAll("tbody tr")].find(r=>c(r.innerText).includes(' + JSON.stringify(planId) + ')); if(!tr) return "norow"; const b=[...tr.querySelectorAll("*")].filter(e=>e.children.length===0 && c(e.innerText)==="删除").pop(); if(!b) return "nobtn"; b.click(); return "ok" })()');
+  const clicked = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const tr=[...document.querySelectorAll("tbody tr")].filter(r=>{const t=c(r.innerText); return t.includes(' + JSON.stringify(planId) + ') && t.includes("每日预算") && !t.includes("素材ID")})[0]; if(!tr) return "norow"; const b=[...tr.querySelectorAll("*")].filter(e=>e.children.length===0 && c(e.innerText)==="删除").pop(); if(!b) return "nobtn"; b.click(); return "ok" })()');
   if (clicked !== 'ok') throw new Error('删除按钮: ' + clicked);
   const dlg = await wait(page, '[...document.querySelectorAll("*")].some(e=>(e.innerText||"").trim()==="确定要删除计划吗？")', 6000);
   if (!dlg) throw new Error('删除弹窗未出现');
@@ -223,10 +227,34 @@ async function cmdConfirm() {
   if (!planId) throw new Error('用法: copy.mjs confirm <aavid> <planId>');
   const page = await connectFor(aavid);
   await openList(page, aavid);
-  const hit = (await searchPlan(page, planId)) !== 'miss';
-  if (!hit) throw new Error('拒绝出确认图：搜索结果里没有唯一该 ID 的行');
-  const row = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const tr=[...document.querySelectorAll("tbody tr")].find(r=>c(r.innerText).includes(' + JSON.stringify(planId) + ')); return tr ? c(tr.innerText) : "norow" })()');
+  // 用户 2026-11-26：进页面先关掉残留的抽屉/弹窗，避免影响操作
+  await page.eval('(() => { document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",keyCode:27,bubbles:true})); [...document.querySelectorAll(".aurora-qc-modal-close,.aurora-qc-drawer-close,.semi-icon-close,.semi-modal-close")].forEach(e=>{ try{ e.click() }catch(_){} }); return 1 })()');
+  await sleep(600);
+  // 若当前列表已经是「唯一命中该 ID」状态（capture 刚搜过），直接截图，不再重复搜索
+  const already = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const inp=[...document.querySelectorAll("input")].find(x=>/回车搜索|计划名称|计划ID|计划 ID/.test(x.placeholder||"")); const trs=[...document.querySelectorAll("tbody tr")].filter(r=>c(r.innerText).includes("ID：")); if(!inp || c(inp.value)!==(' + JSON.stringify(planId) + ')) return "no"; return (trs.length===1 && c(trs[0].innerText).includes(' + JSON.stringify(planId) + ')) ? "ok" : "no" })()');
+  if (already === 'ok') { mark('confirm-reuse', 'skip-extra-search'); }
+  else {
+    const hit = (await searchPlan(page, planId)) !== 'miss';
+    if (!hit) throw new Error('拒绝出确认图：搜索结果里没有唯一该 ID 的行');
+  }
+  const row = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const tr=[...document.querySelectorAll("tbody tr")].filter(r=>{const t=c(r.innerText); return t.includes(' + JSON.stringify(planId) + ') && t.includes("每日预算") && !t.includes("素材ID")})[0]; return tr ? c(tr.innerText) : "norow" })()');
   if (row === 'norow') throw new Error('拒绝出确认图：列表里没有该 ID 的行');
+  // 用户 2026-11-26：截图前必须先按回车刷新计数，等「共N条计划」变成 1，避免残留旧计数（曾出现共45条）
+  const pressEnter = '(() => { const i=[...document.querySelectorAll("input")].find(x=>/回车搜索|计划名称|计划ID/.test(x.placeholder||"")); if(!i) return "noinput"; i.focus(); i.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",code:"Enter",keyCode:13,which:13,bubbles:true})); i.dispatchEvent(new KeyboardEvent("keyup",{key:"Enter",code:"Enter",keyCode:13,which:13,bubbles:true})); return "enter" })()';
+    const readCount = '(() => { const t=document.body.innerText||""; const m=t.match(/共\s*(\d+)\s*条(?:计划|记录)/); const r=[...document.querySelectorAll("tbody tr")].filter(x=>(x.innerText||"").includes("ID：")).length; return (m?m[1]:"-1")+"|"+r })()';
+  let cnt = "-1", rows = "0";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await page.eval(pressEnter);
+    for (let k = 0; k < 25; k++) {
+      await sleep(600);
+      const cv = String(await page.eval(readCount)).split("|");
+      cnt = cv[0]; rows = cv[1] || "0";
+      if (cnt === "1" || rows === "1") break;
+    }
+    if (cnt === "1" || rows === "1") break;
+  }
+  mark("confirm-count", "共" + cnt + "条计划 行=" + rows);
+  if (!(cnt === "1" || rows === "1")) console.log("WARN 截图前计数不是1：共" + cnt + "条计划 行=" + rows);
   const outDir = path.join(W, 'qc');
   fs.mkdirSync(outDir, { recursive: true });
   const shot = path.join(outDir, 'confirm-' + planId + '.png');
@@ -397,7 +425,7 @@ async function addMaterialsViaDrawer(page, aavid, planId, names, opts = {}) {
   if (!targets.length) throw new Error('找不到千川标签页');
   // 绑定到当前驱动的那个标签页（有 id 就按 id，没有就按连接时的 URL 兜底）
   const tgt = (page.id && targets.find((t) => t.id === page.id)) || targets.find((t) => t.url === page.url) || targets[0];
-  const res = await pickAllOnTarget(tgt, names);
+  const res = await pickAllOnTarget(tgt, names, opts.onlyIds, opts.onlyRows);
   if (res.error) throw new Error(res.error);
   mark('pick', JSON.stringify(res.log));
   if (opts.cancelAfterPick) {
@@ -418,6 +446,15 @@ async function cmdMaterials() {
   const p = paramsFile ? JSON.parse(fs.readFileSync(paramsFile, 'utf8')) : {};
   const names = Object.values(p.awemeNames || {});
   if (!names.length) throw new Error('params.json 里没有 awemeNames，拿不到抖音号名单');
+  const onlyMode = process.argv.includes('--only') || process.argv[6] === 'only';
+  let onlyIds = null;
+  let onlyRows = null;
+  if (onlyMode) {
+    const ml = Array.isArray(p.materialsList) ? p.materialsList : [];
+    onlyIds = ml.map((x) => String((x && x.id) || x)).filter(Boolean);
+    onlyRows = ml.map((x) => ({ img: String((x && x.img) || ''), row: String((x && x.row) || ''), aweme: String((x && x.aweme) || ''), awemeId: String((x && x.awemeId) || ''), date: String((x && x.date) || '') })).filter((x) => x.row || x.img);
+    if (!onlyIds.length) throw new Error('params.json 里没有 materialsList（先用带素材清单的 capture 抓一次）');
+  }
   if (dry) {
     const page0 = await connectFor(aavid);
     mark('connected');
@@ -438,32 +475,40 @@ async function cmdMaterials() {
   const prePick = ['nav-done','injected','page-ready','tabs','search-box','list-ready','search-unique','material-tab','drawer-material','material-src','material-type','popup','popup-offscreen'];
   let res;
   try {
-    res = await addMaterialsViaDrawer(page, aavid, planId, names, { cancelAfterPick: process.argv.includes('--picktest') });
+    res = await addMaterialsViaDrawer(page, aavid, planId, names, { cancelAfterPick: process.argv.includes('--picktest'), onlyIds, onlyRows });
   } catch (e) {
+    if (String(e.message).indexOf('ONLY_MISSING') === 0) throw e;
     if (prePick.indexOf(LAST) < 0) throw e;
     mark('materials-retry', String(e.message).slice(0, 90));
     const p2 = await reopenTab(aavid);
-    res = await addMaterialsViaDrawer(p2, aavid, planId, names, { cancelAfterPick: process.argv.includes('--picktest'), _reopened: true });
+    res = await addMaterialsViaDrawer(p2, aavid, planId, names, { cancelAfterPick: process.argv.includes('--picktest'), _reopened: true, onlyIds, onlyRows });
   }
-  mark('result', JSON.stringify({ totalVideos: res.totalVideos, submitted: res.submitted, picktest: process.argv.includes('--picktest') }));
+  mark('result', JSON.stringify({ totalVideos: res.totalVideos, submitted: res.submitted, picktest: process.argv.includes('--picktest'), only: res.only || null }));
 }
 
-// 一条龙：新建 → 发布 → 等 10s → 按计划名搜到新计划 → 详情抽屉加素材
+// 一条龙：新建 → 发布 → 按计划名搜到新计划 → 详情抽屉加素材
 async function searchByName(page, name) {
-  for (let i = 1; i <= 3; i++) {
+  const okExpr = '(() => { const trs=[...document.querySelectorAll("tbody tr")].filter(r=>(r.innerText||"").indexOf("ID：")>=0); return trs.length===1 && (trs[0].innerText||"").indexOf(' + JSON.stringify(name) + ')>=0 })()'
+  const searchOnce = async () => {
     await focusAndType(page, PLAN_SEARCH, name)
     await sleep(700)
     await pressEnter(page)
-    const ok = await wait(page, '(() => { const trs=[...document.querySelectorAll("tbody tr")].filter(r=>(r.innerText||"").indexOf("ID：")>=0); return trs.length===1 && (trs[0].innerText||"").indexOf(' + JSON.stringify(name) + ')>=0 })()', i === 1 ? 8000 : 5000)
-    if (ok) return true
-    await sleep(800)
+    return await wait(page, okExpr, 8000)
   }
-  return false
+  if (await searchOnce()) return true
+  // 用户 2026-11-26：搜不到 → 刷新界面一次 → 再搜；仍搜不到就报异常，不做额外重试
+  mark('search-reload', 'once')
+  try { await page.eval('location.reload()') } catch (e) {}
+  await sleep(6000)
+  try { await page.eval(INJECT) } catch (e) {}
+  await sleep(1200)
+  return await searchOnce()
 }
 
 async function cmdAll() {
   const aavid = process.argv[3], paramsFile = process.argv[4]
   const argv0 = process.argv.slice(0, 2)
+  const onlyFlag = process.argv.includes('--only')
   process.argv = argv0.concat(['create', aavid, paramsFile])
   await cmdCreate()
   process.argv = argv0.concat(['publish'])
@@ -477,18 +522,17 @@ async function cmdAll() {
   await dismissBubbles(page)
   mark('list-ready')
   let newId = null, rowText = ''
-  for (let i = 0; i < 12 && !newId; i++) {
+  for (let i = 0; i < 1 && !newId; i++) {
     const hit = await searchByName(page, wantName)
     rowText = await page.eval('(() => { const trs=[...document.querySelectorAll("tbody tr")].filter(r=>(r.innerText||"").indexOf("ID：")>=0); return trs.length ? trs[0].innerText.replace(/\s+/g," ").trim() : "" })()')
     const m = String(rowText).match(/ID[:：]\s*(\d{10,})/)
     if (hit && m) newId = m[1]
     else { mark('new-plan-retry', i + ' ' + String(rowText).slice(0, 50)); await sleep(2000) }
   }
-  if (!newId) { try { newId = await newestPlanId(page) } catch (e) {} }
   if (!newId) throw new Error('发布后拿不到新计划 ID（按名字搜也没有）')
   if (String(rowText).indexOf(wantName) < 0) throw new Error('搜到的不是刚建的计划（行=' + String(rowText).slice(0, 60) + ' 期望=' + wantName + '）')
   mark('new-plan', newId + ' ' + wantName)
-  process.argv = argv0.concat(['materials', aavid, newId, paramsFile])
+  process.argv = argv0.concat(onlyFlag ? ['materials', aavid, newId, paramsFile, '--only'] : ['materials', aavid, newId, paramsFile])
   await cmdMaterials()
 }
 

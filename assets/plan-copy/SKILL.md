@@ -416,6 +416,7 @@ node scripts/pick-all.mjs "抖音号名1,抖音号名2,...,抖音号名N"
 | `scripts/readmat.mjs` | 读「添加视频」弹窗当前勾选状态（每号卡片数/已选数），供素材阶段核对 |
 | `scripts/start-qc.cmd` | 双击启动调试浏览器（9222 + `%USERPROFILE%\qc-chrome`，巡航实例） |
 | `scripts/start-qc-copy.cmd` | 双击启动**复制专用**调试浏览器（9223 + `%USERPROFILE%\qc-chrome-copy`，与巡航实例物理隔离；首次需单独登录千川） |
+| `scripts/newmat.mjs` | 投放中计划「达人新发布素材」自动加投：近 N 天未勾选的素材逐号补进计划（`scan` 只读 / `apply` 提交，1.0.35+） |
 
 > **落盘位置**：确认单与删除前截图写在 `$QC_WORKDIR/qc/`（`QC_WORKDIR` 不设时用当前工作目录）。`confirm` 与 `delete` 必须在同一目录/同一 `QC_WORKDIR` 下执行，否则 delete 会以「没有确认单」拒绝；跨会话协作时两边各自指向自己的工作区即可，互不弹授权。
 
@@ -448,3 +449,17 @@ node scripts/copy.mjs all     1860422794525708 qc/params-1880459534529783.json
 > 进列表 → 点商品自选 → 搜 ID 得「共1条」→ 点计划名抓参数 → 存档 → **单条截图 + 等确认** → 删 → nav 新建页 → 商品 → 抖音号 → ROI/预算/计划名 → 发布 → 点计划名 → 素材全选 → 核对数字 → 归档汇报。
 
 更多细节见 `references/01-完整操作手册.md`（536 行完整版）、`references/02-新建界面结构.md`、`references/03-弹窗处理.md`、`references/04-浏览器会话.md`。
+## 只勾原计划素材（--only，1.0.32+）
+
+- 抓清单：capture.mjs 会写 params.materialsList（每条含 素材ID / 文案 / 抖音号名 / 抖音号ID）；已删除的计划加 --deleted 先筛「已删除」再搜 ID。
+- 加素材：copy.mjs materials <aavid> <新计划ID> <params.json> only；或整条复制 copy.mjs all <aavid> <params.json> --only。
+- 匹配规则：先按抖音号收窄，再按文案命中；同账号同文案的重复素材会全部勾选（可能比原计划多 1~2 条）；缺料只记 ONLY-MISSING 日志，随后照常提交。
+
+## 新发布素材自动加投（newmat.mjs，1.0.35+）
+
+- 场景：计划投放中，达人后续发布了新视频，计划不会自动抓取 → 按「近 N 天且未勾选」补进计划。
+- 判据只看弹窗卡片的 `createtime`（视频发布时间），**不要**用「排在最前面就是新素材」这种经验判断（会把超期未勾的误勾）；同一账号同文案的重复视频全部勾选。
+- `node scripts/newmat.mjs scan <aavid> [--days=5] [--plan=ID]` 只读，打印每个号的候选数；`apply` 才真勾选并提交。
+- 只筛一次「投放中」，之后只做「搜 ID → 加素材 → 搜下一个 ID」；搜不到刷新一次，再搜不到就报异常，不反复试。
+- 提交时必须停在**有勾选的账号 tab** 上点「确定」（停在没勾选的号，确定按钮点不动）；点完「确定」即完成，不再核对、不截图。
+- 记录：`$QC_WORKDIR/newmat/records-<aavid>.csv` + `run-*.log` + `state-<aavid>.json`（断点续跑，`--force` 重来）。

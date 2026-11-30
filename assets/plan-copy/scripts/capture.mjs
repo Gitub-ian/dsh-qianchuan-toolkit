@@ -6,7 +6,9 @@ import { connect, sleep, listPages } from '../../live-control/scripts/cdp-lib.mj
 // 复制技能固定连 9223 的独立浏览器实例（与 9222 的巡航实例物理隔离，互不抢标签）。
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223';
 
-const aavid = process.argv[2], planId = process.argv[3], outFile = process.argv[4], suffix = process.argv[5] || '1124';
+const __d = new Date();
+const __def = String(__d.getMonth() + 1).padStart(2, '0') + String(__d.getDate()).padStart(2, '0');
+const aavid = process.argv[2], planId = process.argv[3], outFile = process.argv[4], suffix = process.argv[5] || __def;
 if (!aavid || !planId || !outFile) { console.log('usage: node capture.mjs <aavid> <planId> <outJson> [suffix]'); process.exit(2); }
 const listUrl = 'https://qianchuan.jinritemai.com/overall-prom?aavid=' + aavid + '&campaignType=1&uniTab=ad&uniVideoTab=1&overallPromViewTab=plan';
 const t0 = Date.now();
@@ -99,6 +101,46 @@ async function matFn() {
   return JSON.stringify({ mat: m, snip: i >= 0 ? t.slice(Math.max(0, i - 60), i + 60) : t.slice(0, 160) });
 }
 
+async function matListFn() {
+  const T = (s) => (s || '').replace(/[\s\u00a0]+/g, ' ').trim();
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ct = (w) => { const els = [...document.querySelectorAll('div,span,li,a,button')].filter((x) => T(x.innerText) === w && x.getBoundingClientRect().width > 0 && x.getBoundingClientRect().y < 210); if (!els.length) return 'miss'; els[els.length - 1].click(); return 'ok' };
+  ct('素材'); await sleep(3500);
+  const sampleH = [];
+  const parse = () => {
+    const byId = new Map();
+    const nodes = [...document.querySelectorAll('div,tr,li')].filter((e) => { const t = e.innerText || ''; return /素材ID[：:]\s*[0-9]{8,}/.test(t) && /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}/.test(t) });
+    for (const r of nodes) {
+      const t = (r.innerText || '').replace(/[\s\u00a0]+/g, ' ');
+      const m = t.match(/素材ID[：:]\s*([0-9]{8,})/);
+      if (!m) continue;
+      if (sampleH.length < 2) sampleH.push(String(r.outerHTML).slice(0, 900));
+      const img = r.querySelector('img');
+      const src = img ? String(img.src || '') : '';
+      const km = src.match(/tos-cn-[^\/]+\/([^~?]+)/);
+      const key = km ? km[1] : '';
+      const am = t.match(/([^\s]{1,30})\s+ID[：:]\s*([A-Za-z0-9_]{5,})\s*-\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/);
+      const rec = { id: m[1], row: t.slice(0, 400), img: key, aweme: am ? am[1] : '', awemeId: am ? am[2] : '', date: am ? am[3] : '' };
+      const prev = byId.get(m[1]);
+      if (!prev || t.length < prev.row.length) byId.set(m[1], rec);
+    }
+    return [...byId.values()];
+  };
+  const pagerItems = () => [...document.querySelectorAll('li.main-vmok-plugin-page-turner__item')].filter((e) => /^\d+$/.test(T(e.innerText)) && e.getBoundingClientRect().x > 1000);
+  let all = parse();
+  const pages = pagerItems().map((e) => T(e.innerText));
+  for (const p of pages) {
+    if (p === '1') continue;
+    const li = pagerItems().find((e) => T(e.innerText) === p);
+    if (!li) continue;
+    li.click(); await sleep(2800);
+    all = all.concat(parse());
+  }
+  const seen = new Set(); const list = [];
+  for (const a of all) { if (!seen.has(a.id)) { seen.add(a.id); list.push(a) } }
+  return JSON.stringify({ pages, count: list.length, list, sampleH });
+}
+
 async function pageFor() {
   try {
     const pages = await listPages();
@@ -114,6 +156,18 @@ const page = await pageFor();
 await page.send('Page.navigate', { url: listUrl }, 20000);
 mark('nav-done');
 await sleep(3000);
+if (process.argv.includes('--deleted')) {
+  await page.eval('(() => { const T = (s) => (s || "").replace(/[\s]+/g, " ").trim(); const a = [...document.querySelectorAll("*")].filter((x) => x.children.length === 0 && T(x.innerText) === "计划视图").pop(); if (a) a.click(); const b = [...document.querySelectorAll("*")].filter((x) => x.children.length === 0 && T(x.innerText) === "商品自选").pop(); if (b) b.click(); return 1 })()', undefined, 20000);
+  await sleep(5000);
+  const box = JSON.parse(await page.eval('(() => { const T = (s) => (s || "").replace(/[\s]+/g, " ").trim(); const leaf = [...document.querySelectorAll("*")].filter((x) => T(x.innerText) === "请筛选计划状态").pop(); if (!leaf) return "null"; let n = leaf; for (let i = 0; i < 5 && n; i++) { const r = n.getBoundingClientRect(); if (r.width > 120 && r.height > 20) return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }); n = n.parentElement } const r2 = leaf.getBoundingClientRect(); return JSON.stringify({ x: Math.round(r2.x + r2.width / 2), y: Math.round(r2.y + r2.height / 2) }) })()', undefined, 20000));
+  const clk = async (x, y) => { await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }); await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }); await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }) };
+  const key = async (k, vk) => { await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code: k, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }); await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code: k, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }) };
+  if (!box) { mark('status-miss'); throw new Error('找不到计划状态筛选框') }
+  await clk(box.x, box.y); await sleep(1500);
+  for (let i = 0; i < 6; i++) { await key('ArrowDown', 40); await sleep(220) }
+  await key('Enter', 13); await sleep(3500);
+  mark('status-deleted')
+}
 const run = (fn, arg, timeout) => page.eval('window.__qcArg=' + JSON.stringify(arg) + ';(' + fn.toString() + ')()', timeout);
 
 let prep = null;
@@ -129,6 +183,13 @@ const aw = JSON.parse(await run(awemesFn, planId, 120000));
 mark('awemes', 'count=' + aw.count + ' pages=' + JSON.stringify(aw.pages) + ' products=' + JSON.stringify(aw.products).slice(0, 120));
 const mat = JSON.parse(await run(matFn, 0, 60000));
 mark('mat', JSON.stringify(mat));
+let matList = { pages: [], count: 0, list: [] };
+try {
+  matList = JSON.parse(await run(matListFn, 0, 120000));
+  mark('matlist', 'count=' + matList.count + ' pages=' + JSON.stringify(matList.pages));
+} catch (e) {
+  mark('matlist-err', String(e.message).slice(0, 90));
+}
 
 const nums = (row.match(/综合营销ROI目标\s*([0-9.]+)/) || [])[1] || '';
 const budget = (row.match(/每日预算\s*([0-9.]+)/) || [])[1] || '';
@@ -139,6 +200,7 @@ const planName = prep.name || '';
 let newName = planName;
 if (/--\d{4}$/.test(planName)) newName = planName.replace(/--\d{4}$/, '--' + suffix);
 else if (/--\d{4}/.test(planName)) newName = planName.replace(/--\d{4}(?!.*--\d{4})/, '--' + suffix);
+else if (/-\d{4}$/.test(planName)) newName = planName.replace(/-\d{4}$/, '--' + suffix);
 else newName = planName + '--' + suffix;
 
 const awemeNames = {};
@@ -151,6 +213,8 @@ const params = {
   productName: prodIds.length ? aw.products[prodIds[0]] : '',
   awemeIds, awemeNames,
   roi: nums, budget,
+  materialsList: matList.list,
+  materialsListCount: matList.count,
   origin: { planId, planName, state, awemes: aw.count, chipAwemes: chip, materials: mat.mat },
   note: 'capture.mjs ' + new Date().toISOString()
 };

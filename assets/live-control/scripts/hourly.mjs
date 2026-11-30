@@ -204,7 +204,10 @@ async function gatherAccount(group) {
   for (const target of group.targets) {
     const rule = resolveRule(cfg, target)
     const hr = targetHour(data, target, adMap)
-    const row = rows.find((r) => (target.awemeUniqueId && r.aweme === target.awemeUniqueId) || r.aweme === target.awemeName || (target.awemeName && r.aweme.includes(target.awemeName.slice(0, 4)))) || null
+    let row = rows.find((r) => (target.awemeUniqueId && r.aweme === target.awemeUniqueId) || r.aweme === target.awemeName || (target.awemeName && r.aweme.includes(target.awemeName.slice(0, 4)))) || null
+    // 刷新没就绪时，上面那份一次性快照不可信（2026-11-30 15:55 由此误报 row-not-found）→ 重读最多 12s
+    if (!row && !rf) { log('      刷新未就绪且快照里没有该行，重读最多 12s…'); row = await readRowOf(page, target, 12000) }
+    if (row) pageNotReady.delete(target.id)
     const acts = readJsonl(P.actions).filter((a) => a.ok && !a.dryRun && a.aavid === acct.aavid && a.aweme === target.awemeName)
     const other = target.delivery === 'standby' ? deliveringAccount(cfg, target) : null
     const normalDecision = () => {
@@ -220,7 +223,19 @@ async function gatherAccount(group) {
     //   需要动、但行上不是「+」→ 才走排查流程（截图 → 日志 → 刷新 → 3 分钟）。
     let d
     if (target.delivery === 'standby') d = { action: 'skip', reason: 'standby：该抖音号实际由 ' + (other ? other.key + '(' + entryLabel(other.entry) + ')' : '其他账号') + ' 投放，此账号仅备用，不控' }
-    else if (!row) d = { action: 'skip', reason: 'row-not-found：列表里没找到这个抖音号（是否已解绑/改名？）' }
+    else if (!row) {
+      if (!rf) {
+        // 页面没渲染好 ≠ 抖音号解绑：按「页面未就绪」记异常，并约 2 分钟后加跑一轮（受轮次最小间隔限制）
+        // 同一目标最多加跑 3 次，避免页面一直坏时每 2 分钟刷一次异常
+        const n = (pageNotReady.get(target.id) || 0) + 1
+        pageNotReady.set(target.id, n)
+        const retryAt = Date.now() + 120000
+        if (n <= 3 && typeof extras !== 'undefined') extras.push(retryAt)
+        d = { action: 'skip', anomaly: 'page-not-ready', retryAt: n <= 3 ? retryAt : undefined, reason: 'page-not-ready：列表刷新后未就绪，重读 12s 仍读不到该抖音号（页面没渲染出来，不是解绑/改名）；' + (n <= 3 ? hm2(retryAt) + ' 加跑一轮（第 ' + n + '/3 次）' : '已连续 ' + n + ' 轮未就绪，停止加跑，等下个节点') }
+      } else {
+        d = { action: 'skip', anomaly: 'row-not-found', reason: 'row-not-found：页面已就绪，但列表里确实没有这个抖音号（是否已解绑/改名？）' }
+      }
+    }
     else {
       const want = normalDecision()
       if (want.action !== 'control') d = want
@@ -264,7 +279,7 @@ async function gatherAccount(group) {
     if (d.anomaly) {
       out.anomalies.push({ aweme: rec.aweme, kind: d.anomaly, msg: d.reason, hour: hr.hour, shot: d.shot || null, evidence: d.evidence || [] })
       // 异常必须有可回溯材料：截图路径 + 证据链写进 errors.jsonl
-      jl(P.errors, { ts: new Date().toISOString(), account: acct.key, aweme: rec.aweme, kind: d.anomaly, msg: d.reason, shot: d.shot || null, evidence: d.evidence || [] })
+      if (!DRY) jl(P.errors, { ts: new Date().toISOString(), account: acct.key, aweme: rec.aweme, kind: d.anomaly, msg: d.reason, shot: d.shot || null, evidence: d.evidence || [] })
     }
     log('    ' + '[' + rec.entryLabel + '] ' + rec.aweme + ' [' + (row ? row.status : '未找到') + '] ' + hr.hour + '时 消耗 ' + rec.cost + ' 净成交 ' + rec.gmv + ' ROI ' + rec.roi + ' → ' + d.action + ' ' + (d.reason || ''))
   }
@@ -357,21 +372,29 @@ async function refreshList(page, acct, why = '') {
     href = await hrefOf(page)
     if (pathOf(href) !== wantPath) { log('    [' + acct.key + '] 回列表页失败，仍在 ' + (pathOf(href) || '未知')); return false }
   }
-  let origin0 = null
-  try { origin0 = String(await page.eval('performance.timeOrigin')) } catch (e) {}
-  await page.send('Page.reload', { ignoreCache: true }, 20000).catch(() => {})
-  // 等真正的重新加载：timeOrigin 变了才算新文档，否则会读到刷新前的旧 DOM（或空 DOM）
-  await pollEval(page, 'performance.timeOrigin', (v) => v && String(v) !== origin0, 12000, 200)
-  await sleep(300)
   const wantLayout = acct.entry === 'square' ? 'square' : 'uni-prom'
-  const ready = !!(await pollEval(page, expr('row-state.js'), (s) => {
+  const readyCheck = (s) => {
     try {
       const v = JSON.parse(s)
       if (!v || !v.hasAwemeCol || !v.iconsReady) return false
       if (v.layout !== wantLayout) return false
       return (v.rows || []).some((r) => r.aweme && String(r.aweme).trim().length > 1)
     } catch (e) { return false }
-  }, 15000, 350))
+  }
+  // 最多刷新两次：2026-11-30 15:55 就是 reload 后 15s 表格一直没画出来，
+  // 一次性判定「未就绪」后又用残 DOM 读了列表 → 误报 row-not-found。第二次刷新多给一次机会。
+  let ready = false
+  for (let attempt = 1; attempt <= 2 && !ready; attempt++) {
+    if (attempt > 1) log('    [' + acct.key + '] 列表仍未就绪，再刷新一次（第 2 次）')
+    let origin0 = null
+    try { origin0 = String(await page.eval('performance.timeOrigin')) } catch (e) {}
+    await page.send('Page.reload', { ignoreCache: true }, 20000).catch(() => {})
+    // 等真正的重新加载：timeOrigin 变了才算新文档，否则会读到刷新前的旧 DOM（或空 DOM）
+    await pollEval(page, 'performance.timeOrigin', (v) => v && String(v) !== origin0, 12000, 200)
+    await sleep(300)
+    ready = !!(await pollEval(page, expr('row-state.js'), readyCheck, attempt === 1 ? 15000 : 12000, 350))
+    if (ready) break
+  }
   const nowPath = pathOf(await hrefOf(page))
   if (!ready || nowPath !== wantPath) {
     log('    [' + acct.key + '] 刷新后未就绪（页面 ' + (nowPath || '未知') + '，row-state ' + (ready ? 'ok' : '未就绪') + '）')
@@ -483,6 +506,9 @@ async function resolveState(page, acct, target, adId) {
   return { state: 'unknown', evidence: ev, shot, reason: ev.join(' / ') }
 }
 
+// 列表刷新未就绪的连续计数（page-not-ready 加跑上限）
+const pageNotReady = new Map()
+
 // ---------- 执行阶段 ----------
 // 提交失败后的自动重试：3 分钟后加跑一轮；同一目标连续失败 2 次就停手，交人工
 const failStreak = new Map()
@@ -578,9 +604,10 @@ function digestInfo(hs) {
   }
   const decisions = []
   let anomalies = 0
+  const kinds = new Map()
   for (const r of rounds) {
     for (const a of r.accounts || []) {
-      anomalies += (a.anomalies || []).length
+      for (const x of a.anomalies || []) { anomalies++; kinds.set(x.kind || 'unknown', (kinds.get(x.kind || 'unknown') || 0) + 1) }
       for (const d of a.decisions || []) decisions.push({ t: tms(r.ts), d })
     }
   }
@@ -597,7 +624,7 @@ function digestInfo(hs) {
     const okN = acts.filter((a) => a.ok).length
     lines.push('控量 ' + acts.length + ' 次（成功 ' + okN + ' / 失败 ' + (acts.length - okN) + '）：' + acts.map((a) => hm2(tms(a.ts)) + (a.ok ? ' ✅' : ' ❌')).join('、'))
   }
-  lines.push('异常 ' + anomalies + ' 条')
+  lines.push('异常 ' + anomalies + ' 条' + (kinds.size ? '（' + [...kinds].map(([k, n]) => k + '×' + n).join(' / ') + '）' : ''))
   return { title: (anomalies ? '⚠️' : '') + head, text: lines.join('\n'), level: anomalies ? 'warn' : 'info' }
 }
 async function pushDigest(hs) {
@@ -607,6 +634,14 @@ async function pushDigest(hs) {
 }
 async function flushDueDigests() {
   if (!(WATCH && DIGEST)) return
+  // 停机过久（夜间暂停、电脑关机、DSH 重启）时不要补发一串旧整点播报：只补最近 2 个整点，更早的直接跳过
+  const keepFrom = hourStartOf() - 2 * 3600000
+  if (DIGEST_LAST < keepFrom) {
+    const skipped = Math.round((keepFrom - DIGEST_LAST) / 3600000)
+    log('整点播报：跳过错过的 ' + skipped + ' 个整点（停机过久，不补发）')
+    DIGEST_LAST = keepFrom
+    saveDigestLast(DIGEST_LAST)
+  }
   while (DIGEST_LAST + 3605000 <= Date.now()) {
     await pushDigest(DIGEST_LAST)
     DIGEST_LAST += 3600000

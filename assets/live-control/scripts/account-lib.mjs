@@ -79,18 +79,34 @@ export async function ensureTabFor(acct, say = () => {}) {
     page = await connect('jinritemai', { id: hit.id })
     say('复用标签页 ' + acct.key + '：' + (hit.title || hit.url || '').slice(0, 40))
   } else {
-    const id = await createTab(listUrl(acct))
-    let found = null
-    for (let i = 0; i < 40 && !found; i++) {
-      await sleep(150)
-      const now = await listPages()
-      found = now.find((p) => p.id === id || ((p.type === 'page') && (p.url || '').includes('aavid=' + acct.aavid) && wantPath.test(p.url || '')))
+    // 兜底一：同账号已有千川页（停在 home / 详情 / 其它入口）→ 复用并导航到列表。
+    // 目的：标签页渲染异常时不要再每轮新建一个空白页（11-30 曾堆出 61 个空白页的死循环）。
+    // 只复用自己的 aavid，绝不抢其它账号的标签页。
+    const same = pages.find((p) => p.type === 'page'
+      && (p.url || '').includes('aavid=' + acct.aavid)
+      && /qianchuan\.jinritemai\.com/.test(p.url || ''))
+    if (same) {
+      page = await connect('jinritemai', { id: same.id })
+      say('复用同账号已有页（' + acct.key + '，导航到列表）：' + (same.url || '').slice(0, 40))
+      await page.send('Page.navigate', { url: listUrl(acct) }).catch(() => {})
+      await pollUntil(async () => {
+        const now = await listPages()
+        const h = now.find((p) => p.id === same.id)
+        return h && wantPath.test(h.url || '') ? h : null
+      }, 8000, 300)
+    } else {
+      const id = await createTab(listUrl(acct))
+      let found = null
+      for (let i = 0; i < 40 && !found; i++) {
+        await sleep(150)
+        const now = await listPages()
+        found = now.find((p) => p.id === id || ((p.type === 'page') && (p.url || '').includes('aavid=' + acct.aavid) && wantPath.test(p.url || '')))
+      }
+      if (!found) throw new Error('新建标签页失败（' + acct.key + '）')
+      page = await connect('jinritemai', { id: found.id })
+      say('新建标签页 ' + acct.key + '：' + (found.url || '').slice(0, 60))
     }
-    if (!found) throw new Error('新建标签页失败（' + acct.key + '）')
-    page = await connect('jinritemai', { id: found.id })
-    say('新建标签页 ' + acct.key + '：' + (found.url || '').slice(0, 60))
   }
-  page.tabId = hit ? hit.id : page.tabId
   say('标签页就绪 ' + Math.round(Date.now() - t0) + 'ms')
   return page
 }

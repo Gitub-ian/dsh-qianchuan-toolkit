@@ -54,6 +54,7 @@ const clickTab = (name) => `(()=>{const ls=[...document.querySelectorAll('${NAV}
 // 只取真能被点到的卡片：弹窗 DOM 里有隐藏同构副本，坐标取自副本会点击落空或点穿页面
 // 返回全部去重卡片 id（网格多行、可横向滚动；滚动与命中判定交给 cardPos）
 const listCards = `(()=>{const seen=new Set();const out=[];for(const c of document.querySelectorAll('${CARD}')){const w=c.querySelector('[itemid]')||c;const id=w.getAttribute('itemid');if(!id||seen.has(id))continue;const r=c.getBoundingClientRect();if(r.width<10||r.height<10)continue;seen.add(id);out.push({id,y:Math.round(r.y),x:Math.round(r.x)})}out.sort((a,b)=>a.y-b.y||a.x-b.x);return out.map(o=>o.id)})()`
+const allCards = '(()=>{const out=[];for(const c of document.querySelectorAll("' + CARD + '")){const w=c.querySelector("[itemid]")||c;const id=w.getAttribute("itemid");if(!id)continue;const r=c.getBoundingClientRect();if(r.width<10||r.height<10)continue;const im=c.querySelector("img");const src=im?String(im.src||""):"";const km=src.match(/tos-cn-[^\\/]+\\/([^~?]+)/);out.push([id,String(w.getAttribute("title")||""),km?km[1]:""])}return JSON.stringify(out)})()'
 const chainInfo = (id) => `(()=>{const c=[...document.querySelectorAll('${CARD}')].map(x=>x).filter(x=>(x.querySelector('[itemid]')||x).getAttribute('itemid')===${JSON.stringify(id)})[0];if(!c)return null;const out=[];let a=c;for(let i=0;i<8&&a&&a!==document.body;i++,a=a.parentElement){const s=getComputedStyle(a);const r=a.getBoundingClientRect();out.push({t:a.tagName,c:String(a.className).slice(0,60),ox:s.overflowX,oy:s.overflowY,sl:a.scrollLeft,sw:a.scrollWidth,cw:a.clientWidth,x:Math.round(r.x),w:Math.round(r.width),tr:s.transform.slice(0,30)})}return out})()`
 // 面板被渲染到视口右侧外（左边界≥innerWidth）时，强制 fixed 定位到屏幕内，避免点不到卡片
 const fixOffscreen = `(()=>{const el=document.querySelector('.main-vmok-plugin-create-material-list');if(!el)return 'nolist';let a=el.offsetParent,tf=null;while(a&&a!==document.documentElement){const s=getComputedStyle(a);if(s.transform&&s.transform!=='none'){tf=a;break}a=a.offsetParent}if(!tf){let p=el.parentElement;while(p&&p!==document.documentElement){const s=getComputedStyle(p);if(s.transform&&s.transform!=='none'){tf=p;break}p=p.parentElement}}if(tf){tf.style.transform='none'}let r=el.getBoundingClientRect();if(!(r.x>=0&&r.x+40<innerWidth)){el.style.position='fixed';el.style.left='320px';el.style.top='60px';el.style.zIndex='99999';el.style.background='#fff';el.style.maxHeight=(innerHeight-90)+'px';el.style.overflow='auto'}const r2=el.getBoundingClientRect();return 'tf='+(tf?String(tf.className).slice(0,42):'none')+' x='+Math.round(r.x)+' -> '+Math.round(r2.x)})()`
@@ -111,13 +112,27 @@ async function selectCards(c, ids) {
 const scrollStep = '(()=>{const roots=[...document.querySelectorAll("[class*=create-material]")];const els=new Set();for(const r of roots){let a=r;for(let i=0;i<8&&a;i++,a=a.parentElement)els.add(a)}let n=0;for(const el of els){if(el===document.body||el===document.documentElement)continue;const rc=el.getBoundingClientRect();if(!rc||rc.width<10)continue;const s=getComputedStyle(el);if((s.overflowX==="auto"||s.overflowX==="scroll")&&el.scrollWidth>el.clientWidth+4){el.scrollLeft=Math.min(el.scrollLeft+Math.round(el.clientWidth*0.8),el.scrollWidth-el.clientWidth);n++}if((s.overflowY==="auto"||s.overflowY==="scroll")&&el.scrollHeight>el.clientHeight+4&&el.clientHeight>200){el.scrollTop=Math.min(el.scrollTop+Math.round(el.clientHeight*0.6),el.scrollHeight-el.clientHeight);n++}}return n})()'
 
 // 供 copy.mjs 复用：在已打开的「添加视频」弹窗里按名单逐个抖音号全选，返回结构化日志
-export async function pickAllOnTarget(target, names) {
+export async function pickAllOnTarget(target, names, onlyIds, onlyRows) {
+  const ONLY = Array.isArray(onlyIds) && onlyIds.length ? new Set(onlyIds.map(String)) : null
   const c = await connect(target)
   const modalOpen = await ev(c, `(()=>/已选择\\s*\\d+\\/200/.test(document.body.innerText))()`)
   if (!modalOpen) return { error: '「添加视频」弹窗没开，先点「添加视频」' }
   await ev(c, resetScroll)
   
   const log = []
+  const matchedIds = new Set()
+  const matchedTitles = []
+  const OROWS = Array.isArray(onlyRows) ? onlyRows : []
+  const IMGS = new Set(OROWS.map((r) => (r && typeof r === 'object' ? String(r.img || '') : '')).filter(Boolean))
+  const WHITE = OROWS.map((r) => (r && typeof r === 'object' ? String(r.row || '') : String(r))).map((r) => r.replace(/[\s\u00a0]+/g, '')).filter(Boolean)
+  const USE_IMG = IMGS.size > 0
+  const DRY = process.env.QC_ONLY_DRYRUN === '1'
+  const DUMP = process.env.QC_DUMP_CARDS === '1'
+  const cardsAll = []
+  console.log('MATCH-MODE ' + (USE_IMG ? 'img' : 'title') + ' imgs=' + IMGS.size + ' rows=' + WHITE.length)
+  console.log('WHITE-SAMPLE ' + JSON.stringify(WHITE.slice(0, 2).map((t) => t.slice(0, 50))) + ' IMG-SAMPLE ' + JSON.stringify([...IMGS].slice(0, 2)))
+  let onlyClicked = 0
+  let onlyDiag = null
   const fixRes = 'skip'
   for (const name of names) {
     let r = await ev(c, clickTab(name))
@@ -133,17 +148,106 @@ export async function pickAllOnTarget(target, names) {
       if (t === 'OK') { refreshed = true; await sleep(1200); ids = await pollCards(c, 12000) }
     }
     const before = await ev(c, getSel)
+    if (DUMP) {
+      try {
+        const arr = JSON.parse(await ev(c, '(() => { const out = []; for (const c of document.querySelectorAll("' + CARD + '")) { const w = c.querySelector("[itemid]") || c; const id = w.getAttribute("itemid"); if (!id) continue; out.push([id, String(w.getAttribute("title") || ""), String(w.getAttribute("createtime") || ""), String(w.getAttribute("authoruid") || ""), String(w.getAttribute("awemeuid") || "")]) } return JSON.stringify(out) })()'))
+        for (const a of arr) cardsAll.push({ tab: name, id: a[0], title: a[1], createtime: a[2], authoruid: a[3], awemeuid: a[4] })
+      } catch (e) { console.log('DUMP-ERR ' + String(e.message).slice(0, 80)) }
+    }
     let sel = { clicked: 0, retried: 0, skipped: 0, already: 0, unknown: [] }
-    if (ids.length) sel = await selectCards(c, ids)
+    if (ONLY) {
+      const rowsTab = OROWS.filter((r0) => r0 && typeof r0 === 'object' && (String(r0.aweme || '') === name || String(r0.awemeId || '') === name))
+      const rowsUse = rowsTab.length ? rowsTab : OROWS
+      if (!rowsTab.length) console.log('FALLBACK-ALL ' + name)
+      const whiteTab = rowsUse.map((r0) => (r0 && typeof r0 === 'object' ? String(r0.row || '') : String(r0))).map((s) => s.replace(/[\s\u00a0]+/g, '')).filter(Boolean)
+      const r = await selectOnly(c, ONLY, whiteTab, 25000, IMGS, USE_IMG, DRY)
+      sel = { clicked: r.clicked, retried: 0, skipped: 0, already: 0, unknown: [], picked: r.picked }
+      onlyDiag = r.diag || null
+      for (const id of r.picked) matchedIds.add(String(id))
+      for (const t of r.pickedTitles) matchedTitles.push(t)
+      onlyClicked += r.clicked
+      await ev(c, resetScroll)
+    } else if (ids.length) sel = await selectCards(c, ids)
     const after = await ev(c, getSel)
     if (refreshed) { await ev(c, filterToggle); await sleep(600) }
     log.push({ name, cards: ids.length, before, after, delta: after - before, clicked: sel.clicked, retried: sel.retried, already: sel.already, unknown: sel.unknown, skipped: sel.skipped, why: sel.why, pos: await ev(c, listPos), note: ids.length ? undefined : '该号主页无可投视频（取消过滤后仍为空）' })
+  }
+  if (DUMP) {
+    const fsmod = await import('node:fs')
+    fsmod.writeFileSync(process.env.QC_DUMP_FILE || 'cards-dump.json', JSON.stringify(cardsAll))
+    console.log('DUMP-WROTE ' + cardsAll.length)
+  }
+  let onlyInfo = null
+  if (ONLY) {
+    const matchedRows = WHITE.filter((r) => matchedTitles.some((t) => r.indexOf(t) >= 0))
+    const missRow = WHITE.filter((r) => matchedRows.indexOf(r) < 0)
+    const missId = WHITE.length ? [] : [...ONLY].filter((id) => !matchedIds.has(id))
+    onlyInfo = { want: WHITE.length || ONLY.size, matched: WHITE.length ? matchedRows.length : matchedIds.size, missing: missRow.slice(0, 10).map((r) => r.slice(0, 90)).concat(missId.slice(0, 10)), missingCount: missRow.length + missId.length, clicked: onlyClicked }
+    console.log('CARD-DIAG ' + JSON.stringify(onlyDiag))
+    try { console.log('SRC-OPTS ' + JSON.stringify(await ev(c, '(() => { const es = [...document.querySelectorAll("[class*=select],[class*=Select]")].map((e) => String(e.innerText || "").replace(/[\s]+/g, " ").trim()).filter((t) => t); return es.slice(0, 15) })()'))) } catch (e) { console.log('SRC-OPTS err ' + String(e.message).slice(0, 80)) }
+    if (onlyInfo.missingCount) console.log('ONLY-MISSING ' + onlyInfo.missingCount + ' ' + JSON.stringify(onlyInfo.missing))
+  }
+  if (DRY) {
+    const cx = await ev(c, '(() => { const bs = [...document.querySelectorAll("button")].filter((b) => b.innerText.trim() === "取消" && b.getBoundingClientRect().width > 0); if (!bs.length) return "NOCANCEL"; const r = bs[bs.length - 1].getBoundingClientRect(); return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)] })()')
+    if (Array.isArray(cx)) { await click(c, cx[0], cx[1]); await sleep(800) }
+    return { ok: true, dryRun: true, submitted: false, only: onlyInfo, log }
   }
   const okb = await ev(c, `(()=>{const bs=[...document.querySelectorAll('button')].filter(b=>b.innerText.trim()==='确定'&&b.getBoundingClientRect().width>0);if(!bs.length)return 'NOOK';const r=bs[bs.length-1].getBoundingClientRect();return [Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)]})()`)
   let submitted = false
   if (Array.isArray(okb)) { await click(c, okb[0], okb[1]); await sleep(5000); submitted = true }
   const total = await ev(c, `(()=>{const m=document.body.innerText.match(/共\\d+个视频/);return m?m[0]:null})()`)
-  return { ok: true, fix: fixRes, submitted, totalVideos: total, log }
+  return { ok: true, fix: fixRes, submitted, totalVideos: total, only: onlyInfo, log }
+}
+
+function titleOf(id) {
+  return '(() => { const ws = [...document.querySelectorAll("' + CARD + '")].map((x) => x.querySelector("[itemid]")).filter((x) => x && x.getAttribute("itemid") === ' + JSON.stringify(String(id)) + '); if (!ws.length) return ""; return String(ws[0].getAttribute("title") || "").replace(/[\s\u00a0]+/g, "") })()'
+}
+
+async function selectOnly(c, ONLY, WHITE, maxMs, IMGS, USE_IMG, DRY) {
+  const seen = new Set(); const picked = new Set(); const pickedTitles = []; const sample = []; let clicked = 0; let idle = 0
+  const __report = () => { try { console.log('ONLY-SAMPLE ' + JSON.stringify(sample)) } catch (e) {} }
+  const t0 = Date.now()
+  while (Date.now() - t0 < maxMs && idle < 2) {
+    let ids = []
+    try { ids = await ev(c, listCards) } catch (e) { ids = [] }
+    let added = 0
+    for (const id of ids) if (!seen.has(id)) { seen.add(id); added++ }
+    const hits = []
+    if (WHITE.length) {
+      let pairs = []
+      try { pairs = JSON.parse(await ev(c, allCards)) } catch (e) { pairs = [] }
+      for (const pr of pairs) {
+        const id = pr[0]; const raw = String(pr[1] || '')
+        if (picked.has(id)) continue
+        const t = raw.replace(/[\s\u00a0]+/g, '')
+        if (sample.length < 6 && t) sample.push(t.slice(0, 60))
+        if (!t && !USE_IMG) continue
+        const hit = USE_IMG ? IMGS.has(String(pr[2] || '')) : WHITE.some((r) => r.indexOf(t) >= 0)
+        if (hit) hits.push([id, t])
+      }
+    } else if (ONLY) {
+      for (const id of ids) if (ONLY.has(String(id)) && !picked.has(id)) hits.push([id, ''])
+    }
+    for (const hp of hits) {
+      const id = hp[0]; const t = hp[1]
+      if (picked.has(id)) continue
+      if (!DRY) {
+        const p = await ev(c, cardPos(id))
+        if (!p || p.err || typeof p.x !== 'number') continue
+        if ((await ev(c, isSel(id))) !== 1) { await click(c, p.x, p.y); clicked++ }
+      } else clicked++
+      picked.add(id)
+      if (t) pickedTitles.push(t)
+      await sleep(120)
+    }
+    idle = added ? 0 : idle + 1
+    const moved = await ev(c, scrollStep)
+    await sleep(350)
+    if (!moved && !added) break
+  }
+  const diag = await ev(c, '(() => { const cards=[...document.querySelectorAll("' + CARD + '")].slice(0,3); return cards.map((c) => { const w=c.querySelector("[itemid]")||c; const attrs={}; for (const a of w.attributes) attrs[a.name]=String(a.value).slice(0,90); const img=c.querySelector("img"); return { itemid:w.getAttribute("itemid"), attrs, img:img?String(img.src).slice(0,180):null, text:(c.innerText||"").replace(/\s+/g," ").slice(0,120), html:String(c.outerHTML).slice(0,400) } }) })()')
+  console.log('ONLY-SAMPLE ' + JSON.stringify(sample))
+  return { clicked, seen: [...seen], picked: [...picked], pickedTitles, diag }
 }
 
 async function main() {
