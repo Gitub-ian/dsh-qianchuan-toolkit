@@ -10,7 +10,15 @@ import { expr } from './expr-util.mjs'
 import { sleep, connect, listPages, createTab } from './cdp-lib.mjs'
 import { ensureLoaded, pollUntil, dismissOverlays } from './page-lib.mjs'
 
-export const detailUrl = (aavid, adId) => 'https://qianchuan.jinritemai.com/uni-prom/detail?aavid=' + aavid + '&adId=' + adId
+// 详情页地址必须跟产品线一致：乘方（campaignType=1）的详情在 overall-prom/detail，
+// 拿 uni-prom/detail 去开乘方计划会落不到详情（页头没有计划ID）→ 日志核对报 no-detail-head。
+export const detailUrl = (acct, adId) => {
+  const aavid = typeof acct === 'string' ? acct : acct.aavid
+  const square = typeof acct === 'string' ? false : acct.entry === 'square'
+  return square
+    ? 'https://qianchuan.jinritemai.com/overall-prom/detail?aavid=' + aavid + '&adId=' + adId + '&campaignType=1'
+    : 'https://qianchuan.jinritemai.com/uni-prom/detail?aavid=' + aavid + '&adId=' + adId
+}
 export const listUrl = (acct) => acct.entry === 'square'
   ? 'https://qianchuan.jinritemai.com/overall-prom?aavid=' + acct.aavid + '&campaignType=1'
   : 'https://qianchuan.jinritemai.com/uni-prom?aavid=' + acct.aavid

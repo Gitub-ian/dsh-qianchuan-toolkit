@@ -44,10 +44,13 @@
 
 删除确认单 30 分钟失效；`delete` 没有有效确认单会直接拒绝。素材按一波流：一个弹窗、全号从上到下勾完、只点一次「确定」。
 
+**净成交口径（1.0.40+）**：创编页营销目标卡片里 ROI 右侧是单选 `label.aurora-qc-radio-button-wrapper`（「1小时净成交金额」/「24小时净成交金额」，选中态 class 含 `-checked`）。`copy.mjs` 默认切到 **24小时净成交金额**；**原计划是 1 小时就带 `QC_METRIC=1h`**（按用户 2026-12-02 规则「口径参考原计划」，看列表行退款优化周期）。日志核对：`metric24 ok(clicked)` / `metric24 skip(1h)` / `metric24-bubble …`；失败重试 3 次仍不生效会直接中止（不发布）。切口径前脚本会先关 P3 火萤气泡（shadowRoot 里 `div.firefly-content__button`，`textContent`=「我知道了」、`innerText` 为空，只能按 textContent 匹配 + 真实鼠标点）——不关它会压住卡片把点击吃掉，表现是连点多次仍 `metric24 fail`。
+
 ## 附：已知脚本缺陷（技术备忘，非守则）
 
 - plan-copy/scripts/pick-all.mjs：补点=取消勾选 已在 1.0.18 修复；漏勾第二屏 已在 1.0.19 修复。旧版对「视口外的卡」直接记 skipped 跳过（没有滚动这一步），14 个号只勾到 110/135。现在点完一屏后自动把素材弹窗的滚动容器推一屏再点，最多 10 轮；跑完 skipped 应为 0，不为 0 就必须带 chainInfo 如实汇报。
 - copy.mjs all：创编后找新计划 ID 的 -32602 空转 已在 1.0.19 修复（Page.navigate 漏传 aavid）；现在发布后固定等 10s → 按计划名搜索 → 读行内 ID → 直接进详情加素材，不再 5 次 x 8s 重试。
+- copy.mjs all 发布后的「按名搜」会因平台把长计划名断行而失败（如 `水乳2.0&Si y--1201`，报「搜到的不是刚建的计划」，EXIT=3）：日志 `new-plan <ID> <名称>` 里已经有新计划 ID，直接用该 ID 单独跑 `node scripts/copy.mjs materials <aavid> <新计划ID> qc/params-<原计划ID>.json` 补素材即可，不要重建计划。
 - copy.mjs materials 之前在本机卡在 [75.7s] popup，1.0.19 实测 90s 跑完不卡；若再次卡住按守则重开标签页重试后仍失败即报。
 
 ---

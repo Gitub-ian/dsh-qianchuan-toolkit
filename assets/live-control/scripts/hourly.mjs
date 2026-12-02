@@ -13,7 +13,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { sleep } from './cdp-lib.mjs'
-import { expr } from './expr-util.mjs'
+import { expr, setExprVariant } from './expr-util.mjs'
 import { runControl } from './control-lib.mjs'
 import { ensureAccount, ensureTabFor, listUrl, detailUrl } from './account-lib.mjs'
 import { loadTargets, paths, resolveRule, groupByAccount, judgeHourly, appendJsonl, entryLabel, deliveringAccount } from './store.mjs'
@@ -105,7 +105,7 @@ async function ensureAdMap(page, acct, adIds, stage) {
   map.ads ||= {}
   const missing = adIds.filter((id) => !(map.ads[id] && map.ads[id].name))
   for (const id of missing) {
-    await page.send('Page.navigate', { url: detailUrl(acct.aavid, id) })
+    await page.send('Page.navigate', { url: detailUrl(acct, id) })
     const raw = await pollEval(page, expr('admap-head.js'), (v) => { try { return !!JSON.parse(v).adId } catch (e) { return false } }, 12000)
     if (raw) { const o = JSON.parse(raw); map.ads[o.adId] = { name: o.name, uniqueId: o.uniqueId } }
   }
@@ -144,6 +144,8 @@ function targetHour(data, target, adMap) {
 // ---------- 每账号一个标签页（全程复用，不来回切） ----------
 const pageByKey = new Map()
 async function pageFor(acct) {
+  // 乘方与全域的弹窗 DOM 不同：乘方账号全程用 expr/<name>-sq.js 变体
+  setExprVariant(acct.entry === 'square' ? 'sq' : '')
   const cached = pageByKey.get(acct.key)
   if (cached) { const p = await cached.ping(); if (p.ok) return cached }
   const p = await ensureTabFor(acct, (m) => log('    [' + acct.key + '] ' + m))
@@ -334,11 +336,26 @@ function parseLogTime(s) {
   return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], 0).getTime()
 }
 
+// 读「日志」tab 必须两段式：点 tab 会让千川 SPA 换路由、销毁执行上下文，
+// 在同一个 evaluate 里等表格会卡到 CDP 超时（2026-12-01 13:42 乘方 no-log-rows 就是这么来的）。
+async function readLogRows(page) {
+  const ok = (v) => { try { return (JSON.parse(v).rows || []).length > 0 } catch (e) { return false } }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const pre = await pollEval(page, expr('log-rows.js'), ok, 1200).catch(() => null)
+    if (pre) return pre
+    await page.eval(expr('log-tab-click.js')).catch(() => {})
+    await sleep(1800)
+    const post = await pollEval(page, expr('log-rows.js'), ok, 5000).catch(() => null)
+    if (post) return post
+  }
+  return null
+}
+
 async function verifyLog(page, acct, o) {
   const t0 = Date.now()
-  await page.send('Page.navigate', { url: detailUrl(acct.aavid, o.adId) })
+  await page.send('Page.navigate', { url: detailUrl(acct, o.adId) })
   const head = await pollEval(page, expr('admap-head.js'), (v) => { try { return !!JSON.parse(v).adId } catch (e) { return false } }, 12000)
-  const raw = head ? await pollEval(page, expr('plan-log.js'), (v) => { try { return (JSON.parse(v).rows || []).length > 0 } catch (e) { return false } }, 12000) : null
+  const raw = head ? await readLogRows(page) : null
   await page.send('Page.navigate', { url: listUrl(acct) })
   if (!head || !raw) return { ms: Date.now() - t0, verified: false, err: !head ? 'no-detail-head' : 'no-log-rows' }
   const rows = JSON.parse(raw).rows || []
@@ -434,7 +451,7 @@ async function readRowOf(page, target, timeoutMs = 10000) {
 async function readRecentControl(page, acct, adId) {
   if (!adId) return { ok: false, err: 'no-adId' }
   try {
-    await page.send('Page.navigate', { url: detailUrl(acct.aavid, adId) })
+    await page.send('Page.navigate', { url: detailUrl(acct, adId) })
     const raw = await pollEval(page, expr('plan-log.js'), (v) => { try { return (JSON.parse(v).rows || []).length > 0 } catch (e) { return false } }, 12000)
     // 必须等真的回到列表页再往下走（原来是不等就返回，调用方以为还在列表）
     const wantPath = pathOf(listUrl(acct))

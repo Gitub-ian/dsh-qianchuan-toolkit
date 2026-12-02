@@ -1,8 +1,8 @@
 {
   "name": "dsh-qianchuan-toolkit",
-  "version": "1.0.35",
+  "version": "1.0.41",
   "type": "module",
-  "description": "DSH skill bundle for 巨量千川: 直播盯盘自动控量 (qianchuan-live-control) + 乘方计划复制 (qianchuan-plan-copy).",
+  "description": "DSH skill bundle for 巨量千川: 直播盯盘自动控量 (qianchuan-live-control) + 乘方计划复制 (qianchuan-plan-copy) + 素材上传对齐查验 (qianchuan-material-align).",
   "license": "MIT",
   "author": "ian999",
   "homepage": "https://github.com/Gitub-ian/dsh-qianchuan-toolkit",
@@ -21,7 +21,9 @@
     "千川",
     "一键控量",
     "直播",
-    "计划复制"
+    "计划复制",
+    "素材对齐",
+    "素材核对"
   ],
   "engines": {
     "node": ">=18"

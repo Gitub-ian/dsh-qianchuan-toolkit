@@ -1,13 +1,14 @@
 # dsh-qianchuan-toolkit
 
-一个 DSH 技能包，装两个千川技能：
+一个 DSH 技能包，装三个千川技能：
 
 | 技能 | 干什么 |
 |---|---|
 | `qianchuan-live-control` | 直播盯盘 + 一键控量：在自然小时的 :15/:30/:45/:55 读分时数据，当前小时消耗**超过 200 元**且净成交 ROI 低于阈值，就给该抖音号提交一键控量（默认 200 元 / 0.5 小时），提交后回读计划日志核对。 |
 | `qianchuan-plan-copy` | 乘方「推商品」计划复制：搜原计划 → 抓参数 → 确认 → 删除 → 按参数重建 → 逐抖音号全选主页素材 → 核对。 |
+| `qianchuan-material-align` | 素材上传对齐查验：把「对齐表」逐行与本地加投历史记录比对（抖音昵称 + 文案片段），判断每条素材有没有加进计划，输出已添加/未添加报表。纯离线，不用浏览器。 |
 
-两个技能的脚本各自独立（都在自己的 `assets/*/scripts/` 下），只依赖 Node 18+ 内置模块和一个带调试端口的浏览器。
+三个技能的脚本各自独立（都在自己的 `assets/*/scripts/` 下），只依赖 Node 18+ 内置模块和一个带调试端口的浏览器。
 
 ## 为什么是「账号 × 抖音号」
 
@@ -30,7 +31,7 @@ npm install dsh-qianchuan-toolkit
       config: {}
 ```
 
-装好后技能目录里出现 `qianchuan-live-control` 与 `qianchuan-plan-copy` 两个技能，不需要重启。
+装好后技能目录里出现 `qianchuan-live-control`、`qianchuan-plan-copy`、`qianchuan-material-align` 三个技能，不需要重启。
 
 ## 上手（live-control）
 
@@ -76,9 +77,10 @@ node assets/live-control/scripts/hourly.mjs --watch
 ## 目录
 
 ```
-lib/index.js                注册两个技能
+lib/index.js                注册三个技能
 assets/live-control/        SKILL.md + scripts/ + references/ + config.rules.json
 assets/plan-copy/           SKILL.md + references/ + scripts/
+assets/material-align/      SKILL.md + references/ + scripts/（素材上传对齐查验）
 locale/                     插件市场文案
 docs/DETAIL.md              插件详情
 docs/notify.sample.json     通知配置示例

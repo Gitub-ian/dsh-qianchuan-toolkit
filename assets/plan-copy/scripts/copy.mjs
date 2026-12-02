@@ -351,6 +351,7 @@ async function cmdCreate() {
 
   await focusAndType(page, ROI_INPUT, p.roi);
   await focusAndType(page, BUDGET_INPUT, p.budget);
+  if (process.env.QC_METRIC === '1h') mark('metric24', 'skip(1h)'); else await ensureMetric24(page);
   await focusAndType(page, NAME_INPUT, p.planName);
   const vals = await page.eval('JSON.stringify({ nums: [...document.querySelectorAll(".aurora-qc-input-number-input")].map(x => x.value), name: (' + NAME_INPUT + ' || {}).value })');
   mark('form', vals);
@@ -363,11 +364,74 @@ async function cmdCreate() {
 //    → 逐抖音号全选 → 一次确定。禁止走 create-ad?type=e 编辑页加素材。
 const BUBBLE_TEXTS = ['我知道了', '知道了', '不再提示', '跳过'];
 
+async function clickAt(page, x, y) {
+  try {
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x, y: y }, 8000);
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: x, y: y, button: 'left', clickCount: 1 }, 8000);
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x, y: y, button: 'left', clickCount: 1 }, 8000);
+  } catch (e) { }
+}
+
+// ---------- 净成交口径（平台 2026-12 新增，用户 2026-12-02 要求）----------
+// 创编页「综合营销ROI目标」右侧有两个单选项：1小时净成交金额 / 24小时净成交金额。
+// 新建计划默认选 1 小时；用户要求新建时必须选 24 小时。DOM 实测（2026-12-02）：
+//   label.aurora-qc-radio-button-wrapper → 选中态 class 含 -checked；未选中的 label 没有该 class。
+// 想保留 1 小时口径时用 QC_METRIC=1h。
+const METRIC24 = '24小时净成交金额';
+function metricProbe(t) {
+  return '(() => { const T=(s)=>(s||"").replace(/[\s\u00a0]+/g," ").trim();'
+    + ' const labs=[...document.querySelectorAll("label.aurora-qc-radio-button-wrapper")].filter((x)=>x.getBoundingClientRect().width>0);'
+    + ' const hit=labs.find((x)=>T(x.innerText).indexOf(' + JSON.stringify(t) + ')>=0);'
+    + ' if(!hit) return "none"; const r=hit.getBoundingClientRect();'
+    + ' return JSON.stringify({checked:/-checked/.test(String(hit.className||"")), x:Math.round(r.x+r.width/2), y:Math.round(r.y+r.height/2)}) })()'
+}
+async function ensureMetric24(page) {
+  // P3（2026-12-02 实测）：创编页会冒出火萤弹窗「24小时净成交优化目标已上线…」，它压住营销目标区、
+  // 把口径的鼠标点击吞掉（点了不生效）→ 每次切口径前先把已登记气泡关掉，再点。
+  const bd = await dismissBubbles(page, 0).catch(() => 'err');
+  mark('metric24-bubble', String(bd));
+  await sleep(700);
+  let st = null;
+  for (let i = 0; i < 8; i++) {
+    const s = await page.eval(metricProbe(METRIC24), 20000).catch(() => 'none');
+    if (s === 'none') { await sleep(600); continue }
+    st = JSON.parse(s);
+    break
+  }
+  if (!st) { mark('metric24', 'none-option'); throw new Error('创编页没找到「' + METRIC24 + '」选项') }
+  if (st.checked) { mark('metric24', 'ok(already)'); return 'ok' }
+  await page.eval('(() => { const T=(s)=>(s||"").replace(/[\s\u00a0]+/g," ").trim(); const hit=[...document.querySelectorAll("label.aurora-qc-radio-button-wrapper")].find((x)=>T(x.innerText).indexOf(' + JSON.stringify(METRIC24) + ')>=0); if(hit) hit.scrollIntoView({block:"center"}); return 1 })()', 15000).catch(() => {});
+  await sleep(300);
+  // 点一下被吞（弹窗/重算）时重试，最多 3 次；每次点前重新取坐标
+  for (let att = 0; att < 3; att++) {
+    const s2 = await page.eval(metricProbe(METRIC24), 20000).catch(() => 'none');
+    if (s2 === 'none') { await sleep(700); continue }
+    const p2 = JSON.parse(s2);
+    if (p2.checked) { mark('metric24', 'ok(clicked)'); return 'ok' }
+    if (att > 0) { await dismissBubbles(page, 0).catch(() => {}); await sleep(600) }
+    await clickAt(page, p2.x, p2.y)
+    for (let i = 0; i < 8; i++) {
+      await sleep(350);
+      const s = await page.eval(metricProbe(METRIC24), 20000).catch(() => 'none');
+      if (s !== 'none' && JSON.parse(s).checked) { mark('metric24', 'ok(clicked)'); return 'ok' }
+    }
+    mark('metric24-retry', 'att=' + att);
+  }
+  mark('metric24', 'fail');
+  throw new Error('净成交口径没能切到「' + METRIC24 + '」')
+}
+
+// 气泡（火萤引导等）的 innerText 常为空、文字只在 textContent，且可能挂在 shadowRoot 里 →
+// 走 textContent 全量遍历 + CDP 真实鼠标点击（JS .click() 对火萤无效）
 async function dismissBubbles(page, depth = 0) {
   if (depth > 3) return 'deeper';
-  const r = await page.eval('(() => { const texts = ' + JSON.stringify(BUBBLE_TEXTS) + '; const els = [...document.querySelectorAll("span,div,button,a")].filter(e => e.children.length === 0 && texts.indexOf((e.innerText || "").trim()) >= 0 && e.getBoundingClientRect().width > 0); if (!els.length) return "none"; els[els.length - 1].click(); return "dismissed" })()');
-  if (r === 'dismissed') { await sleep(900); return dismissBubbles(page, depth + 1) }
-  return r
+  const find = '(() => { const texts = ' + JSON.stringify(BUBBLE_TEXTS) + '; const out = []; const walk = (root) => { for (const e of root.querySelectorAll("span,div,button,a")) { const t = String(e.textContent || "").replace(/[\\s\\u00a0]+/g, ""); if (texts.indexOf(t) < 0) continue; const r = e.getBoundingClientRect(); if (r.width > 0 && r.height > 0) out.push({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), a: r.width * r.height }); if (e.shadowRoot) walk(e.shadowRoot) } }; walk(document); out.sort((a, b) => a.a - b.a); return out })()';
+  let arr = [];
+  try { arr = await page.eval(find, 8000) } catch (e) { return 'eval-fail' }
+  if (!arr || !arr.length) return 'none';
+  await clickAt(page, arr[0].x, arr[0].y);
+  await sleep(700);
+  return dismissBubbles(page, depth + 1);
 }
 
 // 列表第一行 = 最新创建的计划（列表按创建时间倒序）

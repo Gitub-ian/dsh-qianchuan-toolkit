@@ -20,6 +20,24 @@
       "placeholders": []
     },
     {
+      "name": "log-rows",
+      "file": "expr/log-rows.js",
+      "purpose": "纯读详情页日志表格（不点击不等待），配合 log-tab-click 两段式读日志",
+      "usedBy": [
+        "hourly.mjs"
+      ],
+      "placeholders": []
+    },
+    {
+      "name": "log-tab-click",
+      "file": "expr/log-tab-click.js",
+      "purpose": "只点「日志」tab 后立刻返回（点击会换路由销毁执行上下文，不能在同一 evaluate 里等结果）",
+      "usedBy": [
+        "hourly.mjs"
+      ],
+      "placeholders": []
+    },
+    {
       "name": "cancel-modal",
       "file": "expr/cancel-modal.js",
       "purpose": "关闭含「调控方式」的控量弹窗（点取消）",
@@ -207,6 +225,132 @@
         "account-lib.mjs",
         "control-lib.mjs"
       ],
+      "placeholders": []
+    },
+    {
+      "name": "cancel-modal-sq",
+      "file": "expr/cancel-modal-sq.js",
+      "purpose": "乘方变体：关含「调控方式」的弹窗（弹窗类名 aurora-qc-modal*）",
+      "usedBy": [
+        "control-lib.mjs"
+      ],
+      "placeholders": []
+    },
+    {
+      "name": "close-dialog-sq",
+      "file": "expr/close-dialog-sq.js",
+      "purpose": "乘方变体：同上，更宽松，返回 none/no-cancel/canceled",
+      "usedBy": [
+        "hourly.mjs",
+        "control-lib.mjs"
+      ],
+      "placeholders": []
+    },
+    {
+      "name": "dialog-open-sq",
+      "file": "expr/dialog-open-sq.js",
+      "purpose": "乘方变体：判断控量弹窗是否已出现（认 aurora-qc-modal*）",
+      "usedBy": [
+        "control-lib.mjs"
+      ],
+      "placeholders": []
+    },
+    {
+      "name": "dismiss-overlays-sq",
+      "file": "expr/dismiss-overlays-sq.js",
+      "purpose": "乘方变体：关无关弹窗，同时认 aurora-qc-modal 遮罩",
+      "usedBy": [
+        "page-lib.mjs"
+      ],
+      "placeholders": []
+    },
+    {
+      "name": "fill-sq",
+      "file": "expr/fill-sq.js",
+      "purpose": "乘方变体：选「一键控量」并填预算/时长；文案是「调控总预算」，okMode 用正则兼容",
+      "usedBy": [
+        "control-lib.mjs"
+      ],
+      "placeholders": ["{{BUDGET}}", "{{HOURS}}"]
+    },
+    {
+      "name": "page-state-sq",
+      "file": "expr/page-state-sq.js",
+      "purpose": "乘方变体：页面就绪度/弹窗/遮罩快照（认 aurora-qc-modal*）",
+      "usedBy": [
+        "page-lib.mjs"
+      ],
+      "placeholders": []
+    },
+    {
+      "name": "pause-info-sq",
+      "file": "expr/pause-info-sq.js",
+      "purpose": "乘方变体：读「停止控量」弹窗里的起止时间与预算",
+      "usedBy": [
+        "hourly.mjs"
+      ],
+      "placeholders": ["{{BUDGET}}", "{{HOURS}}"]
+    },
+    {
+      "name": "result-sq",
+      "file": "expr/result-sq.js",
+      "purpose": "乘方变体：读提交后的 toast 与弹窗是否消失",
+      "usedBy": [
+        "control-lib.mjs"
+      ],
+      "placeholders": []
+    },
+    {
+      "name": "submit-dom-sq",
+      "file": "expr/submit-dom-sq.js",
+      "purpose": "乘方变体：DOM 点击「提交」",
+      "usedBy": [
+        "control-lib.mjs"
+      ],
+      "placeholders": []
+    },
+    {
+      "name": "submit-rect-sq",
+      "file": "expr/submit-rect-sq.js",
+      "purpose": "乘方变体：「提交」按钮坐标（坐标兜底路径）",
+      "usedBy": [
+        "control-lib.mjs"
+      ],
+      "placeholders": []
+    },
+    {
+      "name": "pick-sq",
+      "file": "expr/pick-sq.js",
+      "purpose": "乘方变体：读「一键调速」组（认 liveSpeedContent-*）判断可加号/控量中",
+      "usedBy": ["hourly.mjs","control.mjs","control-lib.mjs"],
+      "placeholders": []
+    },
+    {
+      "name": "plus-rect-sq",
+      "file": "expr/plus-rect-sq.js",
+      "purpose": "乘方变体：「+」按钮坐标",
+      "usedBy": ["control-lib.mjs"],
+      "placeholders": []
+    },
+    {
+      "name": "open-plus-sq",
+      "file": "expr/open-plus-sq.js",
+      "purpose": "乘方变体：DOM 点「+」打开调控弹窗",
+      "usedBy": ["control-lib.mjs"],
+      "placeholders": []
+    },
+    {
+      "name": "row-state-sq",
+      "file": "expr/row-state-sq.js",
+      "purpose": "乘方变体：整行状态（消耗/ROI/预算/模式），认 liveSpeedContent-* 组",
+      "usedBy": ["hourly.mjs"],
+      "placeholders": []
+    },
+    {
+      "name": "row-mode-sq",
+      "file": "expr/row-mode-sq.js",
+      "purpose": "乘方变体：单行 mode（plus/pause/none/unknown）",
+      "usedBy": ["control-lib.mjs"],
       "placeholders": []
     }
   ]

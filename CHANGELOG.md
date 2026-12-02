@@ -1,5 +1,52 @@
 # 更新日志
 
+## 1.0.41
+
+- **新增技能 `qianchuan-material-align`（素材上传对齐查验）**：纯离线核对、不碰浏览器。输入一张素材上传对齐表（日期 / 视频链接 / 达人昵称 / 带货产品 / 品牌），输出每行「已添加 / 未添加」，已添加的给出命中计划 ID、计划名称、添加时间。
+  - **两个关键**：① 历史加投记录当数据库——newmat 每次跑完写的 `$QC_WORKDIR/newmat/records-<aavid>.csv`，`scripts/db.mjs build` 汇总成 `align/db.json`（去重口径：计划ID + 昵称 + 文案 + 发布时间）；② 判据是「抖音昵称 + 视频文案片段」是否命中，分五级：L1 文案前缀精确 / L2 片段包含 / L3 前 12 字兜底 / L4 LCS 相似度 ≥0.72 / L5 昵称不一致-文案命中，后三级在报表里标「建议抽查」。
+  - `scripts/align.mjs check <对齐表.xlsx>` 输出三张表（核对结果 / 未添加清单 / 统计），支持 `--exclude=<时间前缀>` 剔除崩溃批次未提交记录、`--db` 指定库、`--records=DIR` 追加记录目录、`--sim` 调相似度阈值。
+  - `scripts/xlsx.mjs` 是零依赖 xlsx 读写（自写 zip/CRC32 + sheet XML + styles），不引入第三方包；Excel 日期序列号自动转 `yyyy-mm-dd`。
+  - 实测（2026-12-02，80 行 × 262 条记录）：`ALIGN rows=80 added=51 missing=29`，51 条全部走「文案前缀精确」，分产品 绷带水2.0 29/8、控油洁面 9/9、绷带油 13/10、绷带水乳2.0 0/2。
+  - **口径边界**：结论是「有没有出现在我们的自动加投记录里」，不等于「素材弹窗里现在没有这张卡」——人工加过、或加投时已是选中态（脚本不重复点）的视频会落成「未添加」，要坐实需进弹窗逐张核对（属页面动作，单独授权）。
+  - 明确不采用抖音作品ID（aweme_id）对齐千川素材ID——两套号，用户 2026-12-02 否决。
+
+## 1.0.40
+
+- **新增「净成交口径」设置（24 小时 / 1 小时）**：创编页营销目标卡片里 ROI 右侧是单选 `label.aurora-qc-radio-button-wrapper`（文本「1小时净成交金额」/「24小时净成交金额」，选中态 class 含 `-checked`，平台默认 1 小时）。`copy.mjs` 新增 `METRIC24`、`metricProbe()`、`ensureMetric24()`，在 `focusAndType(BUDGET_INPUT…)`（约 :361）之后默认强制切到 **24小时净成交金额**；要保留 1 小时时用 `QC_METRIC=1h`（日志记 `metric24 skip(1h)`）。切换用 CDP 真实鼠标，点后轮询 `-checked`，未生效最多重试 3 次（日志 `metric24-retry att=N`），最终失败抛「净成交口径没能切到「24小时净成交金额」」。按用户 2026-12-02 规则：**默认口径参考原计划**（看列表行退款优化周期），原计划是 1 小时就带 `QC_METRIC=1h`。
+- **修「口径切不过去」真因：P3 火萤引导弹窗**：创编页 1–3s 内浮出的气泡（标题「24小时净成交优化目标已上线，让目标更贴近实际结算结果」，正文含综合营销ROI = 24小时净成交金额 ÷ 综合成本）压住营销目标卡片，把口径单选的鼠标点击吃掉，表现是连点多次仍 `metric24 fail`。该气泡在火萤组件 `firefly-react-content` 的 shadowRoot 内 `div.firefly-popper-content`，按钮 `div.firefly-content__button` 的 `textContent`=「我知道了」而 `innerText` 为空 → 只能按 `textContent` 匹配 + CDP 真实鼠标点。`ensureMetric24` 改为先 `dismissBubbles(page,0)`、`sleep(700)` 再探测。弹窗清单已在 `references/05-弹窗清单.md` 登记 P3。
+- 实测（2026-12-02）：1883249743385620 → 新 1883433372929129（24 小时，`metric24 ok(clicked)`，素材共 83，ALL-EXIT=0，193.7s）；1882904543489368 → 新 1883434744412491（`metric24 ok(clicked)`，共 75，322.3s）；1883254024799275 → 新 1883435704379722（原计划 1 小时，`metric24 skip(1h)`，共 63，MAT-EXIT=0）。
+
+## 1.0.39
+
+- **修乘方日志核对第二步仍失败（`no-log-rows`）**：1.0.38 把详情页地址改对后，13:42:34 那笔控量页头能读到计划ID了，但 `plan-log.js` 在详情页里「点日志tab→等表格」写在一个 async evaluate 里，而点 tab 会让千川 SPA 换路由、销毁执行上下文 → `Runtime.evaluate` 直接卡到 20s 超时（探针复现：`CdpError: cdp 超时 20s：Runtime.evaluate`），12s 轮询拿不到结果，记为 `no-log-rows`。
+- 改法：日志读取拆成**两段式**。新增 `expr/log-tab-click.js`（只点「日志」返回 `CLICKED`/`NO_TAB`，立即返回）与 `expr/log-rows.js`（纯读 `tbody tr`，不点击不等待，返回 `{url,hasOp,rows}`）；`hourly.mjs` 新增 `readLogRows(page)`：先读一次（可能已经在日志页），没有再点 tab、等 1.8s、再轮询 5s，最多 2 轮，然后才判失败。`verifyLog` 改为调用它（`hourly.mjs:341` 起）。
+- 只读复核（2026-12-01 13:45）：复用巡航标签页导航到 `overall-prom/detail`，页头 2.8s 读到 `{"adId":"1865511384134871","uniqueId":"SHESYEA","name":"奢思雅官方旗舰店"}`，两段式读日志在 **8.4s** 拿到首行 `2026-12-01 13:42:36 新建 操作: 一键控量 控量预算: 200.00元 控量时长: 0.5小时 控量开始时间: 2026年12月01日 13时42分36秒`（对应 13:42:34 提交，+2s）。
+- `expr/manifest.json` 登记 `log-rows`、`log-tab-click` 两条。
+
+## 1.0.38
+
+- **修「提交成功但日志核对不一致」误报（2026-12-01 11:41，乘方 200 元控量实际已生效）**：日志核对把详情页地址写死成 `https://qianchuan.jinritemai.com/uni-prom/detail?aavid=…&adId=…`，乘方的详情页在 `overall-prom/detail?aavid=…&adId=…&campaignType=1`；拿全域详情地址去开乘方计划落不到详情，页头没有「计划ID」→ 12s 超时报 `{"err":"no-detail-head"}`，告警文案变成「提交成功但日志核对不一致」。
+- 改法：`assets/live-control/scripts/account-lib.mjs` 的 `detailUrl` 改为 entry 感知——`detailUrl(acct, adId)`，`acct.entry === 'square'` 用 `overall-prom/detail…&campaignType=1`，否则 `uni-prom/detail`；传字符串时按全域处理（兼容旧调用）。`hourly.mjs` 三个调用点（补计划名 :108、日志核对 :341、读最近控量 :439）改为传 `acct`。
+- 只读复核（2026-12-01 11:46）：在 `overall-prom/detail` 上 `admap-head.js` 返回 `{"adId":"1865511384134871","uniqueId":"SHESYEA","name":"奢思雅官方旗舰店"}`；`plan-log.js` 首行即 `2026-12-01 11:41:07 新建 操作: 一键控量 控量预算: 200.00元 控量时长: 0.5小时 控量开始时间: 2026年12月01日 11时41分07秒`，与 `submittedAt` `2026-12-01T03:41:06.730Z` 相差 +0.27s，预算/时长/时间三项应全部通过。
+
+## 1.0.37
+
+- **修乘方（`overall-prom?campaignType=1`）一键控量全部提交失败**（2026-12-01 10:33:09 / 10:36:19 连续 3 次，10:36:30 已报 QQ+企业微信）：乘方的调控弹窗类名是 `aurora-qc-modal-wrap / aurora-qc-modal-confirm / aurora-qc-modal-body`，**不含 `ovui-modal`**，而注入片段只认 `.ovui-modal,[role=dialog]` → `dialog-open.js` 恒为 false，被判「弹窗没起来」；点 `+` 其实每次都成功。
+- 做法：**全域片段一个都不动**（保留原脚本），为乘方单独做 15 份变体 `expr/<name>-sq.js`：dialog-open / fill / submit-dom / submit-rect / close-dialog / cancel-modal / dismiss-overlays / result / page-state / pause-info / pick / plus-rect / open-plus / row-state / row-mode；选择器统一补 `[class*="aurora-qc-modal"]`，遮罩补 `[class*="aurora-qc-modal-mask"]`，footer 补 `[class*="footer-"]`。
+- **「一键调速」组类名也变了**：乘方在控量中/新样式下是 `div.liveSpeedContent-*`（内含 `div.title-*` 文字「一键调速」+ `iconPauseFilled`），旧选择器只认 `[class*="assistTask"]` → `pick.js` 的 `speedGroup()` 返回 null，`hasPlus/hasPause` 全 false，报 `code 3 no plus icon`。15 份变体的组查询统一追加 `[class*="liveSpeedContent"]`。
+- **乘方弹窗是两段式**：先选「调控工具」卡片（一键调速 / 素材人群追投 / 搜索抢首屏），点「一键调速」后才出现「调控方式」单选与预算/时长输入。`fill-sq` 改为 async：先点工具卡片（文案以「一键调速」开头且含「额外付出预算」），轮询等 `[class*=radio-item]` 的「一键控量」，点选后再轮询等两个数字输入框，最后填预算/时长。
+- **弹窗判定文案**：乘方弹窗里没有「调控方式」四个字（第一阶段只有「新建调控任务 / 调控工具」），所以 sq 变体一律用 `/调控方式|新建调控任务/`；`dismiss-overlays-sq` 的 BUSINESS 也加「新建调控任务」，避免把自己刚打开的弹窗关掉。
+- `fill-sq` 的 okMode 放宽为 `/调控(总)?预算/`：乘方文案是「调控总预算」，「调控预算」只出现在解释句里。
+- `result-sq` 提交后轮询最多 3.5s：乘方弹窗是 `aurora-qc-fade-leave` 淡出，900ms 时还在 DOM 里，旧逻辑会误报 `dialogGone=false`。
+- `expr-util.mjs` 新增 `setExprVariant(v)` / `exprVariant()`：`expr(name)` 有变体时优先读 `<name>-<v>.js`，没有对应变体（如日志核对片段）自动回退基础文件。
+- 接线：`hourly.mjs` 的 `pageFor(acct)` 按 `acct.entry === 'square'` 切 `sq`（读列表与提交两条路径都经过它）；`control.mjs` 新增 `--entry square`（选标签页优先 `/overall-prom/`，列表 URL 用 `listUrl({entry:'square'})`，否则会去 uni-prom 找行报 `NO_ROW`）。
+- 真实提交验证（2026-12-01 11:09:48）：`control.mjs --entry square --aweme 奢思雅官方旗舰店 --budget 200` 走通「点 + → 弹窗已打开 → 点「一键调速」卡片 → 调控方式=一键控量 → 预算 200 / 0.5 小时 → DOM 点「提交」」，页面回 toast「操作成功」，行内变 ⏸，`暂停/停止控量` 弹窗读到控量时间 11:09:50 ~ 11:39:50、预算 200 元；`actions.jsonl` 记 `ok:true code:0 stage:done`。
+
+## 1.0.36
+
+- **修 `dismissBubbles` 关不掉火萤引导气泡**（用户 2026-12-01 08:16 批准）：旧实现按 `innerText` 匹配，而火萤气泡 `DIV.firefly-content__button` 的 `innerText` 为空、文字只在 `textContent` → 恒返回 `none`，气泡遮挡页面把后续点击吞掉。现改为遍历 `textContent`（含 `shadowRoot`）+ 取命中元素中面积最小者 + **CDP 真实鼠标点击**（JS `.click()` 对火萤无效），点完 700ms 复检并递归，最多 4 层。
+- 影响面：只动 `assets/plan-copy/scripts/copy.mjs`（新增 `clickAt`，重写 `dismissBubbles`），5 处调用点不变。
+- 实测样本（2026-12-01 07:54）：气泡文案「乘方支持查看 24 小时净成交指标啦！」，跳过 @(1640,202) 56×24、下一步 @(1696,202) 68×24，文字仅在 textContent。
 ## 1.0.35
 
 - **新增 `assets/plan-copy/scripts/newmat.mjs`：投放中计划「达人新发布素材」自动加投**（用户 2026-11-30 需求，先在临时副本里做了多轮实测，确认后并入）。判据＝「添加视频」弹窗卡片上的 `createtime`（视频发布时间）落在近 N 天（默认 5）**且该卡未勾选**；超过窗口的未勾选素材不补，只计入 stale。
