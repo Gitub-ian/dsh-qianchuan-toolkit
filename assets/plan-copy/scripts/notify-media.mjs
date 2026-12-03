@@ -75,9 +75,26 @@ export async function pushImage({ file, text, say = () => {} }) {
   return out;
 }
 
-if (process.argv[1] && process.argv[1].endsWith('notify-media.mjs')) {
+export async function pushText({ text, say = () => {} }) {
+  const out = [];
+  for (const ch of loadChannels()) {
+    if (!ch.enabled) continue;
+    try {
+      if (ch.type === 'qq') out.push({ ch: ch.name, part: 'text', ...(await sendQQText(ch, text)) });
+      else if (ch.type === 'wecom') out.push({ ch: ch.name, part: 'text', ...(await sendWecomText(ch, text)) });
+    } catch (e) { out.push({ ch: ch.name, ok: false, err: String(e.message).slice(0, 120) }) }
+  }
+  out.forEach(r => say('[notify] ' + JSON.stringify(r).slice(0, 150)));
+  return out;
+}
+if (process.argv[1] && process.argv[1].endsWith('notify-media.mjs') && process.argv[2] !== '--text') {
   const file = process.argv[2];
   const text = process.argv[3] || '';
   const r = await pushImage({ file, text, say: (s) => console.log(s) });
   console.log('RESULT ' + JSON.stringify(r.map(x => ({ ch: x.ch, part: x.part, ok: x.ok, status: x.status, step: x.step }))));
+}
+
+if (process.argv[1] && process.argv[1].endsWith('notify-media.mjs') && process.argv[2] === '--text') {
+  const r = await pushText({ text: process.argv[3] || '', say: (s) => console.log(s) });
+  console.log('TEXT-RESULT ' + JSON.stringify(r.map(x => ({ ch: x.ch, ok: x.ok, status: x.status }))));
 }

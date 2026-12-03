@@ -195,6 +195,8 @@ const nums = (row.match(/综合营销ROI目标\s*([0-9.]+)/) || [])[1] || '';
 const budget = (row.match(/每日预算\s*([0-9.]+)/) || [])[1] || '';
 const stateM = row.match(/投放中|已暂停|已结束|审核中|未开始/);
 const state = stateM ? stateM[0] : '';
+const metricM = row.match(/退款优化周期\s*(1小时|24小时)净成交/);
+const metric = metricM ? (metricM[1] === '1小时' ? '1h' : '24h') : '';
 const chip = (row.match(/(\d+)\s*抖音号/) || [])[1] || '';
 const planName = prep.name || '';
 let newName = planName;
@@ -212,7 +214,7 @@ const params = {
   productId: prodIds.filter((x) => x.length >= 15)[0] || prodIds[0] || '',
   productName: prodIds.length ? aw.products[prodIds[0]] : '',
   awemeIds, awemeNames,
-  roi: nums, budget,
+  roi: nums, budget, metric,
   materialsList: matList.list,
   materialsListCount: matList.count,
   origin: { planId, planName, state, awemes: aw.count, chipAwemes: chip, materials: mat.mat },
@@ -220,5 +222,5 @@ const params = {
 };
 fs.writeFileSync(outFile, JSON.stringify(params, null, 1));
 mark('written', outFile);
-console.log('SUMMARY ' + JSON.stringify({ planName, newName, roi: nums, budget, state, awemes: aw.count, chip, productId: params.productId, productName: params.productName, mat: mat.mat }));
+console.log('SUMMARY ' + JSON.stringify({ planName, newName, roi: nums, budget, state, awemes: aw.count, chip, productId: params.productId, productName: params.productName, metric: metric, mat: mat.mat }));
 process.exit(0);

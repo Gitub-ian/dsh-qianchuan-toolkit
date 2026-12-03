@@ -32,6 +32,8 @@
 
 三层覆盖（优先级低→高）：`targets.json` 的 `defaults.hourly` → `accounts[].rules.hourly` → `targets[].rules.hourly`，字段：`nodes / roiFloor / minCost / budget / controlHours`。
 
+还可以用 `windows` 按时间段覆盖门槛与预算，例如 `{"from":"17:00","to":"20:00","minCost":150,"roiFloor":2.6,"budget":120}`：左闭右开、`to` 允许 `24:00`、跨零点按环绕处理；落在窗口内用窗口值，窗口外回落上面的基础值。`--doctor` 会逐条打印窗口规则。
+
 ## 2. 数据口径
 
 列表页只给当日累计，没法回答「这个小时怎么样」。技能直接调页面自己的分时接口（同源 fetch，带登录态）：

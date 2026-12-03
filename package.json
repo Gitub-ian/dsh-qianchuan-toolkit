@@ -1,6 +1,6 @@
 {
   "name": "dsh-qianchuan-toolkit",
-  "version": "1.0.41",
+  "version": "1.0.44",
   "type": "module",
   "description": "DSH skill bundle for 巨量千川: 直播盯盘自动控量 (qianchuan-live-control) + 乘方计划复制 (qianchuan-plan-copy) + 素材上传对齐查验 (qianchuan-material-align).",
   "license": "MIT",

@@ -2,6 +2,7 @@
 rem ===== QianChuan debug browser launcher (double-click, no approval needed) =====
 rem port: 9222   profile: %USERPROFILE%\qc-chrome   Chrome first, Edge fallback
 rem This tab (qianchuan login/list) is the start tab: the scripts navigate from it themselves.
+rem Background-throttling flags: keep the SPA rendering while the window is hidden/occluded.
 setlocal
 set "PORT=9222"
 set "PROFILE=%USERPROFILE%\qc-chrome"
@@ -31,6 +32,10 @@ start "" "%BROWSER%" ^
  --no-first-run ^
  --no-default-browser-check ^
  --start-maximized ^
+ --disable-background-timer-throttling ^
+ --disable-renderer-backgrounding ^
+ --disable-backgrounding-occluded-windows ^
+ --disable-features=CalculateNativeWinOcclusion ^
  "https://qianchuan.jinritemai.com/login"
 
 echo [QC] waiting for port %PORT% ...

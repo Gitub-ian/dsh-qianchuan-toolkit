@@ -420,6 +420,7 @@ node scripts/pick-all.mjs "抖音号名1,抖音号名2,...,抖音号名N"
 | `scripts/start-qc.cmd` | 双击启动调试浏览器（9222 + `%USERPROFILE%\qc-chrome`，巡航实例） |
 | `scripts/start-qc-copy.cmd` | 双击启动**复制专用**调试浏览器（9223 + `%USERPROFILE%\qc-chrome-copy`，与巡航实例物理隔离；首次需单独登录千川） |
 | `scripts/newmat.mjs` | 投放中计划「达人新发布素材」自动加投：近 N 天未勾选的素材逐号补进计划（`scan` 只读 / `apply` 提交，1.0.35+） |
+| `scripts/batch-copy.sh` | 一条一条依次复制：队列文件逐条 capture → confirm → delete → all（含素材全选）；常规模式每条等用户确认，`--auto` 批量模式免确认并逐条推 QQ/企业微信 |
 
 > **落盘位置**：确认单与删除前截图写在 `$QC_WORKDIR/qc/`（`QC_WORKDIR` 不设时用当前工作目录）。`confirm` 与 `delete` 必须在同一目录/同一 `QC_WORKDIR` 下执行，否则 delete 会以「没有确认单」拒绝；跨会话协作时两边各自指向自己的工作区即可，互不弹授权。
 
@@ -466,3 +467,16 @@ node scripts/copy.mjs all     1860422794525708 qc/params-1880459534529783.json
 - 只筛一次「投放中」，之后只做「搜 ID → 加素材 → 搜下一个 ID」；搜不到刷新一次，再搜不到就报异常，不反复试。
 - 提交时必须停在**有勾选的账号 tab** 上点「确定」（停在没勾选的号，确定按钮点不动）；点完「确定」即完成，不再核对、不截图。
 - 记录：`$QC_WORKDIR/newmat/records-<aavid>.csv` + `run-*.log` + `state-<aavid>.json`（断点续跑，`--force` 重来）。
+
+## 一条一条依次复制（batch-copy.sh，1.0.44+）
+
+- 触发：用户给多个计划 ID 要求「依次复制」。**常规模式**每条出确认图后停下等用户回「确认删除」；用户说「批量复制」时用 `--auto`（免人工确认，但删除仍走 confirm 确认单 + delete 唯一行校验，每条成功推 QQ + 企业微信）。
+- 队列文件每行：`计划ID [后缀] [ROI]`，`#` 开头为注释；后缀缺省=当天 MMDD。
+- 三步命令：
+  - 常规：`bash scripts/batch-copy.sh <aavid> <queue.txt>` → 出第 1 条确认图后退出码 10，并打印续跑命令；
+  - 续跑：`bash scripts/batch-copy.sh <aavid> <queue.txt> --approved=<TOKEN>` → 删 → 建 → 加素材，然后自动进入下一条并再次停下等确认；
+  - 批量：`bash scripts/batch-copy.sh <aavid> <queue.txt> --auto`
+- 口径跟原计划：`capture.mjs` 写 `params.metric`（读列表行「退款优化周期」），batch 据此设 `QC_METRIC=1h`，否则默认 24小时。
+- 状态目录 `$QC_WORKDIR/qc/batch/<队列名>/`：`<计划ID>.log` / `.token` / `.done`、`results.tsv`、`failed.txt`；已 done 的跳过，失败停在当条（`BATCH-FAIL`）不跳过。
+- `all` 若因「按名搜断行」中断但日志已有 `new-plan`，batch 自动补跑 `materials`，以 `materials-applied ok` 为准。
+- `--dry` 只跑 capture，验证队列与状态目录。

@@ -88,7 +88,40 @@ export function resolveRule(cfg, target) {
   merged.roiFloor = Number(merged.roiFloor)
   merged.minCost = Number(merged.minCost)
   merged.budget = Number(merged.budget)
+  // 分时段标准：windows = [{ from:'17:00', to:'20:00', minCost:150, roiFloor:2.6, budget:120 }]
+  // 落在哪个窗口就用哪个窗口的阈值；都不在就用上面的基础值。时间段左闭右开，to 允许 '24:00'。
+  merged.windows = (Array.isArray(merged.windows) ? merged.windows : []).map((w) => ({
+    from: String(w.from || '').trim(),
+    to: String(w.to || '').trim(),
+    minCost: Number(w.minCost !== undefined ? w.minCost : merged.minCost),
+    roiFloor: Number(w.roiFloor !== undefined ? w.roiFloor : merged.roiFloor),
+    budget: Number(w.budget !== undefined ? w.budget : merged.budget),
+    controlHours: Number(w.controlHours !== undefined ? w.controlHours : merged.controlHours),
+  })).filter((w) => /^\d{1,2}:\d{2}$/.test(w.from) && /^\d{1,2}:\d{2}$/.test(w.to))
   return merged
+}
+
+function minutesOf(hhmm) {
+  const m = String(hhmm).match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return null
+  return Number(m[1]) * 60 + Number(m[2])
+}
+
+/** 取出当前时刻生效的标准（分时段），返回 { minCost, roiFloor, budget, controlHours, window } */
+export function activeWindow(rule, now = new Date()) {
+  const base = { minCost: rule.minCost, roiFloor: rule.roiFloor, budget: rule.budget, controlHours: rule.controlHours, window: null }
+  const list = Array.isArray(rule.windows) ? rule.windows : []
+  if (!list.length) return base
+  const cur = now.getHours() * 60 + now.getMinutes()
+  for (const w of list) {
+    const a = minutesOf(w.from)
+    let b = minutesOf(w.to)
+    if (a == null || b == null) continue
+    if (b === 0 && w.to === '24:00') b = 1440
+    const hit = a < b ? (cur >= a && cur < b) : (cur >= a || cur < b)
+    if (hit) return { minCost: w.minCost, roiFloor: w.roiFloor, budget: w.budget, controlHours: w.controlHours, window: w.from + '-' + w.to }
+  }
+  return base
 }
 
 export function accountOf(cfg, key) { return (cfg.accounts || []).find((a) => a.key === key) }
@@ -134,7 +167,7 @@ export function appendJsonl(file, obj) {
 }
 
 /** 判定：一个抖音号当前小时的聚合 */
-export function judgeHourly(target, hour, rule) {
+export function judgeHourly(target, hour, rule, now = new Date()) {
   if (!hour || !hour.rows || !hour.rows.length) return { action: 'skip', reason: 'no-data' }
   const rows = hour.rows
   const cost = rows.reduce((s, r) => s + Number(r.cost || 0), 0)
@@ -143,10 +176,13 @@ export function judgeHourly(target, hour, rule) {
   const roi = cost > 0 ? gmv / cost : 0
   const base = { cost: round2(cost), gmv: round2(gmv), orders, roi: round2(roi) }
   if (cost <= 0) return { ...base, action: 'skip', reason: 'no-spend' }
+  const eff = activeWindow(rule, now)
+  const meta = { window: eff.window, eff: { roiFloor: eff.roiFloor, minCost: eff.minCost, budget: eff.budget } }
+  const at = eff.window ? '（窗口 ' + eff.window + '）' : ''
   // 小时消耗必须「超过」minCost 才做 ROI 判定（等于不算，避免边界抖动）
-  if (cost <= rule.minCost) return { ...base, action: 'skip', reason: 'below-min-cost' }
-  if (roi < rule.roiFloor) return { ...base, action: 'control', budget: rule.budget, hours: rule.controlHours }
-  return { ...base, action: 'skip', reason: 'roi-ok' }
+  if (cost <= eff.minCost) return { ...base, ...meta, action: 'skip', reason: 'below-min-cost：消耗 ' + round2(cost) + ' ≤ 门槛 ' + eff.minCost + at }
+  if (roi < eff.roiFloor) return { ...base, ...meta, action: 'control', budget: eff.budget, hours: eff.controlHours }
+  return { ...base, ...meta, action: 'skip', reason: 'roi-ok：ROI ' + round2(roi) + ' ≥ ' + eff.roiFloor + at }
 }
 
 function round2(n) { return Math.round(n * 100) / 100 }

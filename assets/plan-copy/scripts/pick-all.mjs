@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url'
 //   2) 切号后轮询等卡片渲染（最多 8s），不要固定 sleep 后立刻取
 //   3) 每张卡片 CDP 真实点击；点完先读「这张卡是否已选中」，只对明确未选中的补点一次——卡片是开关式复选框，二次点已选中的卡等于取消勾选
 //      （「已选择 N/200」是全弹窗计数、刷新有延迟，不能当单卡状态用）
-//   4) 某号 0 卡片 → 取消勾选「过滤不良素材」刷新 → 仍为 0 判定该号确实无视频，继续下一个号
+//   4) 某号 0 卡片 → 直接按空号跳过，继续下一个号（2026-12-03 用户要求：不再点「过滤不良素材」刷新）
 //   5) 全部号点完，一次性点「确定」提交；不再二次进弹窗、不再翻抽屉核对
 import fs from 'node:fs'
 
@@ -142,11 +142,6 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows) {
     await ev(c, resetScroll)
     let ids = await pollCards(c, 8000)
     if (ids.length) { await sleep(1500); ids = await ev(c, listCards) }
-    let refreshed = false
-    if (!ids.length) {
-      const t = await ev(c, filterToggle)
-      if (t === 'OK') { refreshed = true; await sleep(1200); ids = await pollCards(c, 12000) }
-    }
     const before = await ev(c, getSel)
     if (DUMP) {
       try {
@@ -169,8 +164,7 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows) {
       await ev(c, resetScroll)
     } else if (ids.length) sel = await selectCards(c, ids)
     const after = await ev(c, getSel)
-    if (refreshed) { await ev(c, filterToggle); await sleep(600) }
-    log.push({ name, cards: ids.length, before, after, delta: after - before, clicked: sel.clicked, retried: sel.retried, already: sel.already, unknown: sel.unknown, skipped: sel.skipped, why: sel.why, pos: await ev(c, listPos), note: ids.length ? undefined : '该号主页无可投视频（取消过滤后仍为空）' })
+    log.push({ name, cards: ids.length, before, after, delta: after - before, clicked: sel.clicked, retried: sel.retried, already: sel.already, unknown: sel.unknown, skipped: sel.skipped, why: sel.why, pos: await ev(c, listPos), note: ids.length ? undefined : '该号主页无可见素材（按空号跳过）' })
   }
   if (DUMP) {
     const fsmod = await import('node:fs')

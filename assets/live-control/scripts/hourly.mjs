@@ -275,7 +275,7 @@ async function gatherAccount(group) {
       adId: hr.ads[0] || null, rowStatus: row ? row.status : '', live: !!(row && row.live), hasPause: row ? !!row.hasPause : null,
       hour: hr.hour, cost: r2(hr.cost), gmv: r2(hr.gmv), orders: hr.orders,
       roi: hr.cost > 0 ? r2(hr.gmv / hr.cost) : 0,
-      rule: { roiFloor: rule.roiFloor, budget: rule.budget }, decision: d,
+      rule: d.eff ? { roiFloor: d.eff.roiFloor, minCost: d.eff.minCost, budget: d.eff.budget, window: d.window || null } : { roiFloor: rule.roiFloor, minCost: rule.minCost, budget: rule.budget, window: null }, decision: d,
     }
     out.decisions.push(rec)
     if (d.anomaly) {
@@ -283,7 +283,8 @@ async function gatherAccount(group) {
       // 异常必须有可回溯材料：截图路径 + 证据链写进 errors.jsonl
       if (!DRY) jl(P.errors, { ts: new Date().toISOString(), account: acct.key, aweme: rec.aweme, kind: d.anomaly, msg: d.reason, shot: d.shot || null, evidence: d.evidence || [] })
     }
-    log('    ' + '[' + rec.entryLabel + '] ' + rec.aweme + ' [' + (row ? row.status : '未找到') + '] ' + hr.hour + '时 消耗 ' + rec.cost + ' 净成交 ' + rec.gmv + ' ROI ' + rec.roi + ' → ' + d.action + ' ' + (d.reason || ''))
+    const winNote = d.eff && d.window ? ' ［窗口 ' + d.window + '：门槛 ' + d.eff.minCost + ' / ROI<' + d.eff.roiFloor + ' / 预算 ' + d.eff.budget + ' 元］' : ''
+    log('    ' + '[' + rec.entryLabel + '] ' + rec.aweme + ' [' + (row ? row.status : '未找到') + '] ' + hr.hour + '时 消耗 ' + rec.cost + ' 净成交 ' + rec.gmv + ' ROI ' + rec.roi + ' → ' + d.action + ' ' + (d.reason || '') + winNote)
   }
   // 逻辑自查：判定与现场证据不自洽就是异常（不只是「轮空」）
   for (const dd of out.decisions) {
@@ -401,15 +402,23 @@ async function refreshList(page, acct, why = '') {
   // 最多刷新两次：2026-11-30 15:55 就是 reload 后 15s 表格一直没画出来，
   // 一次性判定「未就绪」后又用残 DOM 读了列表 → 误报 row-not-found。第二次刷新多给一次机会。
   let ready = false
-  for (let attempt = 1; attempt <= 2 && !ready; attempt++) {
-    if (attempt > 1) log('    [' + acct.key + '] 列表仍未就绪，再刷新一次（第 2 次）')
+  // 乘方列表加载慢、偶尔整个表格画不出来（2026-12-02 17:45 实测：两次刷新 + 12s 重读都空）。
+  // 第 3 次改成「先点顶部导航『乘方』强制 SPA 重新初始化，再刷新」，并把等待放宽到 20s。
+  for (let attempt = 1; attempt <= 3 && !ready; attempt++) {
+    if (attempt === 2) log('    [' + acct.key + '] 列表仍未就绪，再刷新一次（第 2 次）')
+    if (attempt === 3) {
+      const navText = acct.entry === 'square' ? '乘方' : '全域投放'
+      const nav = await page.eval(expr('nav-click.js', { '{{TEXT}}': navText })).catch(() => 'err')
+      log('    [' + acct.key + '] 两次刷新仍未就绪 → 点导航「' + navText + '」(' + nav + ')，再刷新一次（第 3 次，等 20s）')
+      await sleep(1800)
+    }
     let origin0 = null
     try { origin0 = String(await page.eval('performance.timeOrigin')) } catch (e) {}
     await page.send('Page.reload', { ignoreCache: true }, 20000).catch(() => {})
     // 等真正的重新加载：timeOrigin 变了才算新文档，否则会读到刷新前的旧 DOM（或空 DOM）
     await pollEval(page, 'performance.timeOrigin', (v) => v && String(v) !== origin0, 12000, 200)
     await sleep(300)
-    ready = !!(await pollEval(page, expr('row-state.js'), readyCheck, attempt === 1 ? 15000 : 12000, 350))
+    ready = !!(await pollEval(page, expr('row-state.js'), readyCheck, attempt === 1 ? 18000 : attempt === 2 ? 15000 : 20000, 350))
     if (ready) break
   }
   const nowPath = pathOf(await hrefOf(page))
@@ -727,7 +736,8 @@ if (has('doctor')) {
   console.log('数据目录 ' + P.home)
   for (const g of groupByAccount(cfg)) for (const t of g.targets) {
     const r = resolveRule(cfg, t)
-    console.log('  ' + t.id + ' @' + g.account.key + '(' + entryLabel(g.account.entry) + ')  ROI<' + r.roiFloor + ' 预算' + r.budget + ' 节点' + r.nodes.join(','))
+    console.log('  ' + t.id + ' @' + g.account.key + '(' + entryLabel(g.account.entry) + ')  ROI<' + r.roiFloor + ' 预算' + r.budget + ' 门槛' + r.minCost + ' 节点' + r.nodes.join(','))
+    for (const w of r.windows || []) console.log('      窗口 ' + w.from + '-' + w.to + '：消耗>' + w.minCost + ' 且 ROI<' + w.roiFloor + ' → 控 ' + w.budget + ' 元 / ' + w.controlHours + ' 小时')
   }
   process.exit(0)
 }

@@ -1,5 +1,31 @@
 # 更新日志
 
+## 1.0.44
+
+- **新增「一条一条依次复制」脚本 `assets/plan-copy/scripts/batch-copy.sh`**（2026-12-03 用户要求）：
+  - 队列文件逐条执行 capture → confirm → delete → all（含素材全选）。常规模式每条出确认图后停下等用户回「确认删除」，再用 `--approved=<TOKEN>` 续跑当前条；用户说「批量复制」时用 `--auto`，免人工确认、每条成功推 QQ + 企业微信。
+  - 删除仍强制 confirm 确认单（唯一命中该 ID 的行 + 截图 + TOKEN），`delete` 内部再做唯一行校验；失败停在当条并写 `failed.txt`，不跳过、不换计划。
+  - 状态目录 `$QC_WORKDIR/qc/batch/<队列名>/`：`<计划ID>.log` / `.token` / `.done`、`results.tsv`；`--dry` 只跑 capture 验证队列。
+- **`capture.mjs` 增加 `metric` 字段**：从列表行「退款优化周期」读 `1小时/24小时净成交` 写进 `params.metric`，供 batch 决定口径（列表行另有「升级24小时净成交」宣传标签，正则必须锚定「退款优化周期」）。
+- **`notify-media.mjs` 新增 `pushText` 导出与 `--text` 命令行**：batch 逐条推成功通知，推送失败不影响主流程。
+- **`copy.mjs` 看门狗非 `all` 分支 150s → 200s**（materials 曾 129s 卡 popup 被杀）；**`pick-all.mjs` 去掉「0 卡片 → 点过滤不良素材刷新」**，无素材抖音号直接按空号跳过（2026-12-03 用户要求）。
+
+## 1.0.43
+
+- **修「乘方列表偶发加载不出来 → page-not-ready」**（2026-12-02 17:45 实测：两次刷新各 15s/12s 都没把表格画出来，再重读 12s 仍空，整轮 42.9s 后判 page-not-ready；下一轮点了一下「乘方」导航就恢复了）。
+  - `hourly.mjs` 的 `refreshList()` 从「最多刷新 2 次」改为 **3 次**：第 3 次先点顶部导航「乘方」/「全域投放」（`expr/nav-click.js`）强制 SPA 重新初始化，等 1.8s 再刷新；等待时间分别放宽到 18s / 15s / 20s。
+  - 第 3 次仍不就绪才判 `page-not-ready`，日志会写明「两次刷新仍未就绪 → 点导航…再刷新一次（第 3 次，等 20s）」。
+- **巡航浏览器启动参数补 4 个反节流项**（`assets/live-control/scripts/start-qc.cmd`）：`--disable-background-timer-throttling`、`--disable-renderer-backgrounding`、`--disable-backgrounding-occluded-windows`、`--disable-features=CalculateNativeWinOcclusion`。根因是标签页 `document.hidden=true`（窗口在后台/被遮挡）时 Chrome 会节流渲染与定时器，正好表现为表格十几秒画不出来。
+- 注：已启动的浏览器需**重启一次**才会带上新参数；用桌面快捷方式或 `start-qc.cmd` 启动都会带。
+
+## 1.0.42
+
+- **新增「分时段控量标准」**（2026-12-02 用户定的规则）：`rules.hourly.windows` 支持按时间窗口覆盖门槛与预算，`{ from:'17:00', to:'20:00', minCost:150, roiFloor:2.6, budget:120 }`；时间段左闭右开，`to` 允许 `24:00`，跨零点（如 23:00-02:00）按环绕处理。窗口外的时段回落基础值（`roiFloor`/`minCost`/`budget`）。
+- `store.mjs` 新增 `activeWindow(rule, now)`：返回当前生效的 `{minCost, roiFloor, budget, controlHours, window}`；`resolveRule` 归一化并校验 `windows`（非法 `HH:MM` 丢弃）；`judgeHourly(target, hour, rule, now)` 按当前时刻取窗口，返回里带 `window` 与 `eff` 便于回溯，reason 文案补「消耗 X ≤ 门槛 Y（窗口 …）」「ROI X ≥ Y（窗口 …）」。
+- `hourly.mjs`：判定日志追加「［窗口 17:00-20:00：门槛 150 / ROI<2.6 / 预算 120 元］」；`rounds.jsonl` 的 `rule` 记生效值 + 窗口；`--doctor` 逐窗口打印规则（例：`窗口 17:00-20:00：消耗>150 且 ROI<2.6 → 控 120 元 / 0.5 小时`）。
+- 配置（本机 `qc-live/prod/targets.json` 已按用户口径落盘）：基础 2.6/200/200；**17:00-20:00 消耗>150 且 ROI<2.60 → 控 120 元/0.5h**；**20:00-24:00 消耗>200 且 ROI<2.60 → 控 200 元/0.5h**；窗口外（含 00:00-01:00）用基础值。
+- `selftest.mjs` 新增 10 条窗口用例（17:30 控 120、16:59 不控、19:59/20:00 边界、21:00 控 200、23:59 在窗口、ROI 恰 2.6 不控、窗口外回落基础值），全部 37 条通过。
+
 ## 1.0.41
 
 - **新增技能 `qianchuan-material-align`（素材上传对齐查验）**：纯离线核对、不碰浏览器。输入一张素材上传对齐表（日期 / 视频链接 / 达人昵称 / 带货产品 / 品牌），输出每行「已添加 / 未添加」，已添加的给出命中计划 ID、计划名称、添加时间。

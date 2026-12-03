@@ -25,8 +25,8 @@ const nowIso = () => new Date().toISOString();
 const t0 = Date.now();
 let LAST = 'init';
 const mark = (l, e) => { LAST = l; console.log('[' + ((Date.now() - t0) / 1000).toFixed(1) + 's] ' + l + (e ? ' ' + e : '')); };
-// 看门狗：任何一步卡住都会打印最后一步并退出，避免静默长跑（默认 150s，可用 QC_WATCHDOG 覆盖）
-setTimeout(() => { console.log('[WATCHDOG] 卡在 ' + LAST + '，强制退出'); process.exit(9) }, Number(process.env.QC_WATCHDOG || (process.argv[2] === "all" ? 900000 : 150000)));
+// 看门狗：任何一步卡住都会打印最后一步并退出，避免静默长跑（默认 200s，可用 QC_WATCHDOG 覆盖）
+setTimeout(() => { console.log('[WATCHDOG] 卡在 ' + LAST + '，强制退出'); process.exit(9) }, Number(process.env.QC_WATCHDOG || (process.argv[2] === "all" ? 900000 : 200000)));
 
 // ---------- 通用自愈：关掉标签页重开 ----------
 // 用户 2026-11-21 确认：大多数异常（「添加视频」弹层跑到视口外、抽屉/搜索卡住）关闭标签页重开就能解决。
