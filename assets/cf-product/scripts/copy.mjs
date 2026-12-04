@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { pickAllOnTarget } from './pick-all.mjs';
+import { saveMatlib } from './matlib.mjs';
 import { connect, sleep, listPages, browserSend } from '../../live-control/scripts/cdp-lib.mjs';
 // 复制技能固定连 9223 的独立浏览器实例（与 9222 的巡航实例物理隔离，互不抢标签）。
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223';
@@ -17,8 +18,9 @@ const W = process.env.QC_WORKDIR || process.cwd();
 // ---------- 删除前确认单（硬闸门）----------
 // 规则（用户 2026-11-20 定）：删除前必须把「搜索该计划 ID 后的单条计划截图」原文发给用户并等其确认；
 // 只读图不算发图。confirm 子命令负责产出截图 + 确认单；delete 没有有效确认单一律拒绝。
-// 确认单 30 分钟失效；换计划 ID 或换了截图都要重新 confirm。
-const RECEIPT_TTL_MS = 30 * 60 * 1000;
+// 确认单 5 分钟失效（用户 2026-12-04 定）：超时不报错，改为「重新加载 + 重新搜索」后继续删。
+// 批量模式（--batch / QC_BATCH=1，用户 2026-12-04 定）：不需要人工确认，同一界面直接删，只用行校验兜底。
+const RECEIPT_TTL_MS = 5 * 60 * 1000;
 const receiptPath = (planId) => path.join(W, 'qc', 'confirm', planId + '.json');
 const tokenFor = (planId, ts, shot) => crypto.createHash('sha1').update(planId + '|' + ts + '|' + shot).digest('hex').slice(0, 16);
 const nowIso = () => new Date().toISOString();
@@ -113,6 +115,7 @@ async function pressEnter(page, inputExpr) {
 }
 async function searchPlan(page, planId) {
   for (let i = 1; i <= 2; i++) {
+    await sweepBubbles(page, 'search-' + i);
     await focusAndType(page, PLAN_SEARCH, planId);
     await sleep(700);
     await pressEnter(page);
@@ -120,6 +123,52 @@ async function searchPlan(page, planId) {
     await sleep(800);
   }
   return 'miss'
+}
+const isPlanId = (x) => /^\d{10,}$/.test(String(x || ''));
+// 用户 2026-12-04 定：确认/删除/加素材都复用当前界面已搜出的那一行，不再重复搜索
+async function rowState(page, planId, opts) {
+  // 1.1.3：opts.loose 只给「新计划加素材」用；confirm/delete 仍走严格判定防误删
+  const loose = !!(opts && opts.loose);
+  const pid = JSON.stringify(String(planId));
+  return await page.eval('(() => { const c=(s)=>(s||"").replace(/\\s+/g," ").trim(); const inp=' + PLAN_SEARCH + '; const trs=[...document.querySelectorAll("tbody tr")].filter(r=>c(r.innerText).indexOf("ID：")>=0); if(!loose && !inp) return "noinput"; if(!loose && c(inp.value)!==' + pid + ') return "input:"+c(inp.value).slice(0,40); if(trs.length!==1) return "rows:"+trs.length; return c(trs[0].innerText).indexOf(' + pid + ')>=0 ? "ok" : "other-row" })()')
+}
+// 用户 2026-12-04 定：新计划只按「计划名称」搜一次；1 条直接用，多条精确匹配后取最新一条并截图留证
+async function openRowByName(page, name) {
+  const want = String(name || '').trim();
+  if (!want) throw new Error('openRowByName: 计划名为空');
+  const readRows = '(() => { const c=(s)=>(s||"").replace(/\\s+/g," ").trim(); return [...document.querySelectorAll("tbody tr")].map(r=>c(r.innerText)).filter(t=>t.indexOf("ID：")>=0) })()';
+  const searchOnce = async () => {
+    await sweepBubbles(page, 'search-name');
+    await focusAndType(page, PLAN_SEARCH, want);
+    await sleep(700);
+    await pressEnter(page);
+    for (let i = 0; i < 14; i++) {
+      await sleep(700);
+      const rows = await page.eval(readRows);
+      if (Array.isArray(rows) && rows.length) return rows.map(String);
+    }
+    return [];
+  };
+  let rows = await searchOnce();
+  if (!rows.length) {
+    mark('search-reload', 'name');
+    try { await page.eval('location.reload()') } catch (e) {}
+    await sleep(6000);
+    try { await page.eval(INJECT) } catch (e) {}
+    await sleep(1200);
+    rows = await searchOnce();
+  }
+  const cands = rows.map((t) => { const m = String(t).match(/ID[:：]\s*(\d{10,})/); return { text: t, id: m ? m[1] : '' } }).filter((x) => x.id);
+  const exact = cands.filter((x) => x.text.split('ID：')[0].trim() === want || x.text.indexOf(want) === 0);
+  const picked = exact.length ? exact : cands;
+  if (!picked.length) throw new Error('按计划名搜不到任何行（name=' + want + '）');
+  if (picked.length > 1) {
+    const shot = path.join(W, 'qc', 'newplan-multi-' + Date.now() + '.png');
+    try { await page.eval('window.scrollTo(0,0)'); await page.shot(shot); mark('new-plan-multi-shot', shot) } catch (e) { mark('new-plan-multi-shot', 'err ' + String(e.message).slice(0, 40)) }
+  }
+  const chosen = picked[0];
+  mark('new-plan-pick', JSON.stringify({ name: want, cands: picked.length, picked: chosen.id, why: picked.length > 1 ? 'newest' : 'unique' }));
+  return { id: chosen.id, text: chosen.text, cands: picked.length };
 }
 const PLAN_SEARCH = '[...document.querySelectorAll("input")].find(x => /回车搜索|计划名称|计划ID|计划 ID/.test(x.placeholder||""))';
 const PRODUCT_SEARCH = '[...document.querySelectorAll("input")].find(x => (x.placeholder||"").includes("商品名称"))';
@@ -142,6 +191,7 @@ async function openList(page, aavid) {
   await page.send('Page.navigate', { url: 'https://qianchuan.jinritemai.com/overall-prom?aavid=' + aavid + '&campaignType=1&uniTab=ad&marGoal=1&uniVideoTab=1&overallPromViewTab=plan' }, 15000);
   await sleep(2500);
   mark('nav-done');
+  await sweepBubbles(page, 'nav');
   // 导航后 SPA 常把视图停在上次的「全店托管」，先注入再切视图，否则连搜索框都搜不到
   let injected = false;
   for (let i = 0; i < 6 && !injected; i++) {
@@ -150,6 +200,7 @@ async function openList(page, aavid) {
   mark('injected', injected ? 'ok' : 'fail');
   const ready = await wait(page, '(__qc.text().indexOf("计划视图") >= 0 || __qc.text().indexOf("商品自选") >= 0 || __qc.text().indexOf("全店托管") >= 0)', 20000);
   mark('page-ready', ready ? 'ok' : 'timeout');
+  await sweepBubbles(page, 'page-ready');
   if (!ready) throw new Error('列表页未就绪（没看到 计划视图/商品自选/全店托管 任一文字）');
   await ensurePlanList(page);
 }
@@ -162,6 +213,7 @@ async function ensurePlanList(page) {
   await sleep(1200);
   const r2 = await clickLeaf('商品自选');
   mark('tabs', r1 + '/' + r2);
+  await sweepBubbles(page, 'tabs');
   let ok = await wait(page, '!!(' + PLAN_SEARCH + ')', 12000);
   mark('search-box', ok ? 'ok' : 'timeout');
   if (!ok) {
@@ -190,25 +242,36 @@ async function cmdSearch() {
 async function cmdDelete() {
   const aavid = process.argv[3], planId = process.argv[4], token = process.argv[5];
   if (!planId) throw new Error('用法: copy.mjs delete <aavid> <planId> <确认单TOKEN>');
-  // —— 硬闸门：没有 confirm 产出的确认单，直接拒绝删除（除非显式 --force，但仍会告警）
-  if (token !== '--force') {
+  const batch = process.argv.includes('--batch') || process.env.QC_BATCH === '1';
+  if (!isPlanId(planId)) throw new Error('用法: copy.mjs delete <aavid> <计划ID> <TOKEN>：第 3 个参数必须是数字计划ID，收到 ' + planId);
+  // —— 硬闸门：单条人工复制必须有确认单；批量（用户 2026-12-04 定）不需要人工确认
+  let receipt = null;
+  if (batch) { mark('receipt-skip', 'batch'); }
+  else if (token === '--force') { mark('WARN', '--force 跳过了确认单校验，仅限用户已口头明确授权'); }
+  else {
     const rp = receiptPath(planId);
     if (!fs.existsSync(rp)) throw new Error('拒绝删除：没有确认单 ' + rp + '，先跑 confirm 并把截图原文发给用户');
     const rc = JSON.parse(fs.readFileSync(rp, 'utf8'));
     if (rc.planId !== planId) throw new Error('拒绝删除：确认单不属于计划 ' + planId);
-    if (Date.now() - rc.ts > RECEIPT_TTL_MS) throw new Error('拒绝删除：确认单已超过 30 分钟，重新 confirm');
     if (rc.token !== token) throw new Error('拒绝删除：TOKEN 与确认单不一致（应为 ' + rc.token + '）');
     if (!fs.existsSync(rc.shot)) throw new Error('拒绝删除：确认截图文件丢失 ' + rc.shot);
-    mark('receipt-ok', rc.shot + ' @ ' + new Date(rc.ts).toISOString());
-  } else { mark('WARN', '--force 跳过了确认单校验，仅限用户已口头明确授权'); }
+    if (Date.now() - rc.ts > RECEIPT_TTL_MS) { mark('receipt-stale', Math.round((Date.now() - rc.ts) / 1000) + 's>5min，改为 reload+重搜'); }
+    else { receipt = rc; mark('receipt-ok', rc.shot + ' @ ' + new Date(rc.ts).toISOString()); }
+  }
   const page = await connectFor(aavid);
-  await openList(page, aavid);
-  const hit = (await searchPlan(page, planId)) !== 'miss';
-  if (!hit) throw new Error('未唯一命中，拒绝删除');
-  // 用户 2026-11-26：搜索到删除之间停 1.5s，等页面完全加载，规避加载中删错
-  await sleep(1500);
-  const guard = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const trs=[...document.querySelectorAll("tbody tr")].filter(r=>{const t=c(r.innerText); return t.includes("ID：") && t.includes("每日预算") && !t.includes("素材ID")}); if(trs.length!==1) return "rows="+trs.length; return c(trs[0].innerText).includes(' + JSON.stringify(planId) + ') ? "ok" : "other-row:"+c(trs[0].innerText).slice(0,60) })()');
-  if (guard !== 'ok') throw new Error('删除前校验失败：' + guard);
+  await page.eval(INJECT);
+  // 用户 2026-12-04 定：同一界面直接删；仅当行不在/确认单过期时才 reload + 重搜
+  let rs = receipt ? await rowState(page, planId) : 'stale';
+  if (rs === 'ok') { mark('delete-reuse', 'skip-extra-search'); }
+  else {
+    await openList(page, aavid);
+    const hit = (await searchPlan(page, planId)) !== 'miss';
+    if (!hit) throw new Error('未唯一命中，拒绝删除');
+    rs = await rowState(page, planId);
+    if (rs !== 'ok') throw new Error('删除前行校验失败：' + rs);
+  }
+  await sleep(1200);
+  mark('unique-hit');
   mark('unique-hit');
   const clicked = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const tr=[...document.querySelectorAll("tbody tr")].filter(r=>{const t=c(r.innerText); return t.includes(' + JSON.stringify(planId) + ') && t.includes("每日预算") && !t.includes("素材ID")})[0]; if(!tr) return "norow"; const b=[...tr.querySelectorAll("*")].filter(e=>e.children.length===0 && c(e.innerText)==="删除").pop(); if(!b) return "nobtn"; b.click(); return "ok" })()');
   if (clicked !== 'ok') throw new Error('删除按钮: ' + clicked);
@@ -225,17 +288,22 @@ async function cmdDelete() {
 async function cmdConfirm() {
   const aavid = process.argv[3], planId = process.argv[4];
   if (!planId) throw new Error('用法: copy.mjs confirm <aavid> <planId>');
+  if (!isPlanId(planId)) throw new Error('用法: copy.mjs confirm <aavid> <计划ID>：第 3 个参数必须是数字计划ID，收到 ' + planId);
   const page = await connectFor(aavid);
   await openList(page, aavid);
   // 用户 2026-11-26：进页面先关掉残留的抽屉/弹窗，避免影响操作
   await page.eval('(() => { document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",keyCode:27,bubbles:true})); [...document.querySelectorAll(".aurora-qc-modal-close,.aurora-qc-drawer-close,.semi-icon-close,.semi-modal-close")].forEach(e=>{ try{ e.click() }catch(_){} }); return 1 })()');
   await sleep(600);
-  // 若当前列表已经是「唯一命中该 ID」状态（capture 刚搜过），直接截图，不再重复搜索
-  const already = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const inp=[...document.querySelectorAll("input")].find(x=>/回车搜索|计划名称|计划ID|计划 ID/.test(x.placeholder||"")); const trs=[...document.querySelectorAll("tbody tr")].filter(r=>c(r.innerText).includes("ID：")); if(!inp || c(inp.value)!==(' + JSON.stringify(planId) + ')) return "no"; return (trs.length===1 && c(trs[0].innerText).includes(' + JSON.stringify(planId) + ')) ? "ok" : "no" })()');
-  if (already === 'ok') { mark('confirm-reuse', 'skip-extra-search'); }
+  // 用户 2026-12-04 定：capture 已搜过就停在同一界面直接截图，不再二次搜索
+  let rs = await rowState(page, planId);
+  if (rs === 'ok') { mark('confirm-reuse', 'skip-extra-search'); }
   else {
+    mark('confirm-search', rs);
+    await openList(page, aavid);
     const hit = (await searchPlan(page, planId)) !== 'miss';
-    if (!hit) throw new Error('拒绝出确认图：搜索结果里没有唯一该 ID 的行');
+    if (!hit) throw new Error('拒绝出确认图：搜索结果里没有唯一该 ID 的行（' + rs + '）');
+    rs = await rowState(page, planId);
+    if (rs !== 'ok') throw new Error('确认图前行校验失败：' + rs);
   }
   const row = await page.eval('(() => { const c=(s)=>(s||"").replace(/\s+/g," ").trim(); const tr=[...document.querySelectorAll("tbody tr")].filter(r=>{const t=c(r.innerText); return t.includes(' + JSON.stringify(planId) + ') && t.includes("每日预算") && !t.includes("素材ID")})[0]; return tr ? c(tr.innerText) : "norow" })()');
   if (row === 'norow') throw new Error('拒绝出确认图：列表里没有该 ID 的行');
@@ -285,6 +353,8 @@ async function cmdConfirm() {
 
 async function cmdCreate() {
   const aavid = process.argv[3], p = JSON.parse(fs.readFileSync(process.argv[4], 'utf8'));
+  p.planName = wlPlanName(p.planName);
+  mark('plan-name', p.planName);
   const page = await connectFor(aavid);
   await page.send('Page.navigate', { url: 'https://qianchuan.jinritemai.com/create-ad/overall-product?aavid=' + aavid }, 15000);
   await page.eval(INJECT);   // 必须先注入 __qc，否则 ready 判断里的 __qc.text() 直接抛错
@@ -348,7 +418,11 @@ async function cmdCreate() {
   await page.eval('__qc.clickText("确定")');
   const applied = await wait(page, '/\d+个抖音号/.test(__qc.text())', 8000);
   mark('aweme-applied', applied ? 'ok' : 'timeout');
+  mark('aweme-mask', await waitMasksGone(page, 15000).catch(() => 'err'));
 
+  // 用户 2026-12-04：填表前先清非必要气泡/确认框，避免遮罩吞点击
+  await clearBlockers(page).catch(() => {});
+  await dismissBubbles(page, 0).catch(() => {});
   await focusAndType(page, ROI_INPUT, p.roi);
   await focusAndType(page, BUDGET_INPUT, p.budget);
   if (process.env.QC_METRIC === '1h') mark('metric24', 'skip(1h)'); else await ensureMetric24(page);
@@ -388,6 +462,8 @@ function metricProbe(t) {
 async function ensureMetric24(page) {
   // P3（2026-12-02 实测）：创编页会冒出火萤弹窗「24小时净成交优化目标已上线…」，它压住营销目标区、
   // 把口径的鼠标点击吞掉（点了不生效）→ 每次切口径前先把已登记气泡关掉，再点。
+  const cb = await clearBlockers(page).catch(() => 'err');
+  mark('metric24-blockers', String(cb));
   const bd = await dismissBubbles(page, 0).catch(() => 'err');
   mark('metric24-bubble', String(bd));
   await sleep(700);
@@ -408,7 +484,7 @@ async function ensureMetric24(page) {
     if (s2 === 'none') { await sleep(700); continue }
     const p2 = JSON.parse(s2);
     if (p2.checked) { mark('metric24', 'ok(clicked)'); return 'ok' }
-    if (att > 0) { await dismissBubbles(page, 0).catch(() => {}); await sleep(600) }
+    if (att > 0) { await clearBlockers(page).catch(() => {}); await dismissBubbles(page, 0).catch(() => {}); await sleep(600) }
     await clickAt(page, p2.x, p2.y)
     for (let i = 0; i < 8; i++) {
       await sleep(350);
@@ -434,6 +510,72 @@ async function dismissBubbles(page, depth = 0) {
   return dismissBubbles(page, depth + 1);
 }
 
+// 每个步骤入口都先扫一遍气泡（用户 2026-12-04 要求：进入新界面/刷新后先处理弹窗）：
+// 实测一次全量 textContent+shadowRoot 扫描约 15ms，没气泡时几乎零成本；只有真点到气泡才多花 700ms 递归确认。
+const BUBBLE_STAT = { sweeps: 0, found: 0, ms: 0 };
+async function sweepBubbles(page, where) {
+  const t0 = Date.now();
+  let res = 'none';
+  try { res = await dismissBubbles(page, 0) } catch (e) { res = 'err' }
+  BUBBLE_STAT.sweeps++;
+  if (res === 'err' || res === 'eval-fail') mark('bubble', where + ':' + res);
+  else if (res !== 'none' && res !== 'deeper') { BUBBLE_STAT.found++; mark('bubble', where + ':' + res) }
+  BUBBLE_STAT.ms += Date.now() - t0;
+  return res;
+}
+function bubbleStats() { mark('bubbles', JSON.stringify(BUBBLE_STAT)) }
+
+// ---------- 阻断层清理（用户 2026-12-04 要求：操作前先清非必要气泡/确认框）----------
+// 实测两种 aurora 弹层会吞掉真实鼠标点击（JS .click() 同样无效，必须 CDP 真实鼠标）：
+//   B1「确定要切回1小时净成交综合营销ROI目标吗？」确认框：点「1小时净成交金额」时冒出；
+//      DOM .aurora-qc-modal-wrap + .aurora-qc-modal-mask(z=2000)，遮罩在时 elementFromPoint 返回遮罩本身。
+//      按钮「仍要切换」/「再用用看」——要保持 24 小时口径，点「再用用看」（不切回）。
+//   B2「切换成「24小时净成交金额」后 退款优化周期延长至支付后24小时…」引导气泡：
+//      锚在单选上方、底边贴着单选区，鼠标移开即收起，不需要点。
+// 实测（2026-12-04）：抖音号选择弹窗（.ovui-popup__mask，z=2000）关掉后会残留一层遮罩，
+// 视觉上看不见，但 elementFromPoint 仍返回它 → 「24小时净成交金额」的真实鼠标点击全部被吞
+// （mask 在时 3 次点击都不生效；mask 消失后同坐标一点即中）。所以切口径前必须等遮罩真的没了。
+async function waitMasksGone(page, ms) {
+  const js = '(() => { const ms = [...document.querySelectorAll(".ovui-popup__mask,.aurora-qc-modal-mask")].filter((m) => { const r = m.getBoundingClientRect(); if (!(r.width > 0 && r.height > 0)) return false; const s = getComputedStyle(m); return s.display !== "none" && s.pointerEvents !== "none" }); return ms.length })()';
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    let n = -1;
+    try { n = await page.eval(js, 8000) } catch (e) { return 'eval-fail' }
+    if (n === 0) return 'gone';
+    await sleep(500);
+  }
+  try {
+    const k = await page.eval('(() => { let n = 0; for (const m of [...document.querySelectorAll(".ovui-popup__mask")]) { const r = m.getBoundingClientRect(); if (r.width > 0 && r.height > 0) { m.style.pointerEvents = "none"; m.style.display = "none"; n++ } } return n })()', 10000);
+    return 'forced' + k;
+  } catch (e) { return 'force-fail' }
+}
+const BLOCKER_TEXTS = ['仍要切换', '再用用看', '确定要切回'];
+async function clearBlockers(page) {
+  const acts = [];
+  const mg = await waitMasksGone(page, 6000).catch(() => 'err');
+  if (mg !== 'gone') acts.push('mask:' + mg);
+  for (let i = 0; i < 3; i++) {
+    const js = '(() => {'
+      + ' const need = ' + JSON.stringify(BLOCKER_TEXTS) + ';'
+      + ' const wraps = [...document.querySelectorAll(".aurora-qc-modal-wrap")].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 300 && r.height > 200 });'
+      + ' const w = wraps.find((e) => need.some((t) => String(e.innerText || "").indexOf(t) >= 0));'
+      + ' if (!w) return "none";'
+      + ' const b = [...w.querySelectorAll("button,span,div")].filter((e) => e.children.length === 0 && /^(再用用看|仍要切换)$/.test(String(e.innerText || "").trim()) && e.getBoundingClientRect().width > 0)[0];'
+      + ' if (!b) return "no-btn";'
+      + ' const r = b.getBoundingClientRect();'
+      + ' return JSON.stringify({ label: String(b.innerText || "").trim(), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) })'
+      + '})()';
+    let s = 'none';
+    try { s = await page.eval(js, 15000) } catch (e) { return 'eval-fail' }
+    if (s === 'none') { await clickAt(page, 10, 940); await sleep(300); break }
+    if (s === 'no-btn') { acts.push('modal-no-btn'); break }
+    const o = JSON.parse(s);
+    await clickAt(page, o.x, o.y);
+    acts.push('modal:' + o.label);
+    await sleep(900);
+  }
+  return acts.length ? acts.join('+') : 'none';
+}
 // 列表第一行 = 最新创建的计划（列表按创建时间倒序）
 async function newestPlanId(page) {
   const raw = await page.eval('(() => { const tr = document.querySelector("tbody tr"); return tr ? tr.innerText : "" })()');
@@ -441,14 +583,70 @@ async function newestPlanId(page) {
   return m ? m[1] : null
 }
 
+// ---------- 白名单模式（2026-12-04 用户定的复制规则）----------
+// 素材只勾「标题命中白名单」或「发布时间在近 N 天内」的卡片；不传 --whitelist 时维持全选。
+// 白名单由 whitelist.mjs 从素材数据库生成（1小时净成交 综合营销ROI > 阈值）。
+function autoWhitelistFile() {
+  try {
+    const dir = path.join(W, 'align');
+    if (!fs.existsSync(dir)) return '';
+    const ls = fs.readdirSync(dir).filter((x) => /^whitelist-.*\.json$/.test(x)).sort();
+    return ls.length ? path.join(dir, ls[ls.length - 1]) : '';
+  } catch (e) { return '' }
+}
+// 用户 2026-12-04 定：复制计划「白名单模式」设为默认；QC_WL_OFF=1 切回全选
+function loadWhitelist() {
+  const a = process.argv.find((x) => String(x).indexOf('--whitelist=') === 0);
+  let file = a ? a.slice('--whitelist='.length) : (process.env.QC_WHITELIST || '');
+  const auto = !file && process.env.QC_WL_OFF !== '1';
+  if (auto) file = autoWhitelistFile();
+  if (!file) return null;
+  const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const titles = new Set(Object.keys(j.titles || {}));
+  if (!titles.size) throw new Error('白名单文件里没有 titles: ' + file);
+  const days = Number((j.rule && j.rule.recentDays) || 7);
+  // 同名标题 → 白名单里的多个「素材创建时间」（毫秒）；pick-all 用它在同名卡片里挑最接近的一张
+  const ctMap = new Map();
+  for (const [t, e] of Object.entries(j.titles || {})) {
+    const raw = (Array.isArray(e.cts) && e.cts.length) ? e.cts : (e.ct ? [e.ct] : []);
+    const ms = raw.map((s) => Date.parse(String(s).replace(' ', 'T'))).filter((n) => Number.isFinite(n));
+    if (ms.length) ctMap.set(t, ms);
+  }
+  return { file, titles, ctMap, cutoff: Date.now() - days * 86400000, days, auto, dry: process.env.QC_WL_DRYRUN === '1' };
+}
+// 用户 2026-12-04 定：白名单模式（默认）新建的计划名统一加 bmd 后缀
+function wlPlanName(name) {
+  if (!name) return name;
+  if (process.env.QC_WL_OFF === '1') return name;
+  if (process.argv.includes('--no-whitelist')) return name;
+  return /bmd$/i.test(name) ? name : name + 'bmd';
+}
 // 素材：只在详情页抽屉里加（用户指定路径）
 async function addMaterialsViaDrawer(page, aavid, planId, names, opts = {}) {
-  await openList(page, aavid);
-  await dismissBubbles(page);
-  mark('list-ready');
-  const hit = (await searchPlan(page, planId)) !== 'miss';
-  if (!hit) throw new Error('搜索该 ID 不是唯一 1 条（可见行数不唯一或窗口里没等到结果），拒绝继续');
-  mark('search-unique');
+  let pname = '';
+  if (opts.rowReady) {
+    await page.eval(INJECT);
+    const rs = await rowState(page, planId, { loose: true });
+    if (rs !== 'ok') throw new Error('素材阶段：当前界面不是目标计划行（' + rs + '），拒绝继续');
+    mark('row-ready', 'skip-search');
+  } else if (opts.planName) {
+    await page.eval(INJECT);
+    if (await rowState(page, planId, { loose: true }) === 'ok') { mark('name-reuse', 'skip-search'); }
+    else {
+      await openList(page, aavid);
+      mark('list-ready');
+      const pick = await openRowByName(page, opts.planName);
+      planId = pick.id;
+      mark('plan-by-name', planId + ' ' + opts.planName);
+    }
+  } else {
+    await openList(page, aavid);
+    mark('list-ready');
+    const hit = (await searchPlan(page, planId)) !== 'miss';
+    if (!hit) throw new Error('搜索该 ID 不是唯一 1 条（可见行数不唯一或窗口里没等到结果），拒绝继续');
+    mark('search-unique');
+  }
+  pname = await page.eval('(() => { const tr = [...document.querySelectorAll("tbody tr")].find(r => (r.innerText || "").indexOf(' + JSON.stringify(planId) + ') >= 0); if (!tr) return ""; const t = (tr.innerText || "").split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean); return t.length ? t[0] : "" })()');
   const chip = await page.eval('(() => { const rows = [...document.querySelectorAll("tbody tr")]; const tr = rows.find(r => (r.innerText || "").indexOf(' + JSON.stringify(planId) + ') >= 0); if (!tr) return "norow"; const leaves = [...tr.querySelectorAll("*")].filter(e => e.children.length === 0 && (e.innerText || "").trim().length > 0); const first = (tr.innerText || "").split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean)[0]; let el = leaves.find(e => e.innerText.trim() === first) || leaves.find(e => e.innerText.trim() === "素材"); if (!el) return "nochip"; el.click(); return "ok" })()');
   if (chip !== 'ok') throw new Error('打不开素材入口: ' + chip);
   const opened = await wait(page, '(__qc.text().indexOf("保障历史") >= 0)', 12000);
@@ -458,7 +656,7 @@ async function addMaterialsViaDrawer(page, aavid, planId, names, opts = {}) {
   await sleep(1500);
   const drawer = await wait(page, '(__qc.text().indexOf("素材来源") >= 0)', 15000);
   if (!drawer) throw new Error('详情抽屉-素材 tab 未就绪');
-  await dismissBubbles(page);
+  await sweepBubbles(page, 'mat-drawer');
   mark('drawer-material');
   const typeOk = await wait(page, '(__qc.text().indexOf("素材类型") >= 0)', 8000);
   if (!typeOk) throw new Error('素材类型行未出现');
@@ -475,6 +673,7 @@ async function addMaterialsViaDrawer(page, aavid, planId, names, opts = {}) {
   const popup = await wait(page, '(__qc.text().indexOf("已选择") >= 0)', 15000);
   if (!popup) throw new Error('「添加视频」弹窗未打开');
   mark('popup');
+  await sweepBubbles(page, 'popup');
   // 弹层从右侧滑入，位置会短暂停在视口外：轮询等它落定（≤18s）再看几何
   const geo = await page.eval('(async () => { const sl=(ms)=>new Promise(r=>setTimeout(r,ms)); for (let i=0;i<26;i++){ const e=document.querySelector(".main-vmok-plugin-create-material-list"); if(e){ const r=e.getBoundingClientRect(); if(r.width>400 && r.x < innerWidth-200) return [Math.round(r.x),Math.round(r.width),innerWidth] } await sl(700) } const e2=document.querySelector(".main-vmok-plugin-create-material-list"); if(!e2) return null; const r2=e2.getBoundingClientRect(); return [Math.round(r2.x),Math.round(r2.width),innerWidth] })()', 40000);
   if (!Array.isArray(geo) || geo[0] >= geo[2] - 200) {
@@ -489,9 +688,11 @@ async function addMaterialsViaDrawer(page, aavid, planId, names, opts = {}) {
   if (!targets.length) throw new Error('找不到千川标签页');
   // 绑定到当前驱动的那个标签页（有 id 就按 id，没有就按连接时的 URL 兜底）
   const tgt = (page.id && targets.find((t) => t.id === page.id)) || targets.find((t) => t.url === page.url) || targets[0];
-  const res = await pickAllOnTarget(tgt, names, opts.onlyIds, opts.onlyRows);
+  const res = await pickAllOnTarget(tgt, names, opts.onlyIds, opts.onlyRows, opts.wl);
   if (res.error) throw new Error(res.error);
   mark('pick', JSON.stringify(res.log));
+  res.planName = pname;
+  res.planId = String(planId);
   if (opts.cancelAfterPick) {
     // 验证用：勾完不提交，直接取消，计划数据不变
     const cx = await clickByText(page, '取消');
@@ -504,12 +705,20 @@ async function addMaterialsViaDrawer(page, aavid, planId, names, opts = {}) {
 }
 
 async function cmdMaterials() {
-  const aavid = process.argv[3], planId = process.argv[4], paramsFile = process.argv[5];
+  const aavid = process.argv[3];
+  let planId = process.argv[4];
+  const paramsFile = process.argv[5];
   const dry = process.argv.includes('--dry');
-  if (!aavid || !planId) throw new Error('用法: node copy.mjs materials <aavid> <计划ID> [params.json] [--dry]');
+  const rowReady = process.argv.includes('--row-ready');
+  if (!aavid || !planId) throw new Error('用法: node copy.mjs materials <aavid> <计划ID|计划名称> [params.json] [--dry] [--row-ready]');
+  if (/\.json$/i.test(String(planId))) throw new Error('用法错误：materials 第 2 个参数是计划ID（或计划名称），params 文件放第 3 个参数');
+  const byName = !isPlanId(planId);
+  if (byName) mark('plan-arg-name', String(planId).slice(0, 40));
   const p = paramsFile ? JSON.parse(fs.readFileSync(paramsFile, 'utf8')) : {};
   const names = Object.values(p.awemeNames || {});
   if (!names.length) throw new Error('params.json 里没有 awemeNames，拿不到抖音号名单');
+  const wl = loadWhitelist();
+  if (wl) mark('whitelist', 'titles=' + wl.titles.size + ' recentDays=' + wl.days + ' dry=' + wl.dry + ' auto=' + (wl.auto ? 1 : 0) + ' file=' + wl.file);
   const onlyMode = process.argv.includes('--only') || process.argv[6] === 'only';
   let onlyIds = null;
   let onlyRows = null;
@@ -539,21 +748,29 @@ async function cmdMaterials() {
   const prePick = ['nav-done','injected','page-ready','tabs','search-box','list-ready','search-unique','material-tab','drawer-material','material-src','material-type','popup','popup-offscreen'];
   let res;
   try {
-    res = await addMaterialsViaDrawer(page, aavid, planId, names, { cancelAfterPick: process.argv.includes('--picktest'), onlyIds, onlyRows });
+    res = await addMaterialsViaDrawer(page, aavid, planId, names, { cancelAfterPick: process.argv.includes('--picktest'), onlyIds, onlyRows, wl, rowReady, planName: byName ? String(planId) : wlPlanName(p.newName || p.planName || '') });
   } catch (e) {
     if (String(e.message).indexOf('ONLY_MISSING') === 0) throw e;
     if (prePick.indexOf(LAST) < 0) throw e;
     mark('materials-retry', String(e.message).slice(0, 90));
     const p2 = await reopenTab(aavid);
-    res = await addMaterialsViaDrawer(p2, aavid, planId, names, { cancelAfterPick: process.argv.includes('--picktest'), _reopened: true, onlyIds, onlyRows });
+    res = await addMaterialsViaDrawer(p2, aavid, planId, names, { cancelAfterPick: process.argv.includes('--picktest'), _reopened: true, onlyIds, onlyRows, wl, rowReady, planName: byName ? String(planId) : wlPlanName(p.newName || p.planName || '') });
   }
-  mark('result', JSON.stringify({ totalVideos: res.totalVideos, submitted: res.submitted, picktest: process.argv.includes('--picktest'), only: res.only || null }));
+  bubbleStats();
+  if (res && res.planId) planId = String(res.planId);
+  mark('result', JSON.stringify({ totalVideos: res.totalVideos, submitted: res.submitted, picktest: process.argv.includes('--picktest'), only: res.only || null, whitelist: res.whitelist || null }));
+  // 用户 2026-12-04 定：复制/加素材成功后，把该计划本轮读到的全部卡片写进在投素材库（与 newmat 同一格式）
+  if (res && res.submitted && res.matlib && Array.isArray(res.matlib.awemes) && res.matlib.awemes.length && process.env.QC_MATLIB_OFF !== '1') {
+    const lib = saveMatlib({ planId: String(planId), planName: String(res.planName || p.newName || wlPlanName(p.planName) || ''), aavid: String(aavid), syncedAt: new Date().toISOString(), source: 'plan-copy', awemes: res.matlib.awemes });
+    mark('lib-sync', lib.log);
+  }
 }
 
 // 一条龙：新建 → 发布 → 按计划名搜到新计划 → 详情抽屉加素材
 async function searchByName(page, name) {
   const okExpr = '(() => { const trs=[...document.querySelectorAll("tbody tr")].filter(r=>(r.innerText||"").indexOf("ID：")>=0); return trs.length===1 && (trs[0].innerText||"").indexOf(' + JSON.stringify(name) + ')>=0 })()'
   const searchOnce = async () => {
+    await sweepBubbles(page, 'search-name')
     await focusAndType(page, PLAN_SEARCH, name)
     await sleep(700)
     await pressEnter(page)
@@ -573,30 +790,28 @@ async function cmdAll() {
   const aavid = process.argv[3], paramsFile = process.argv[4]
   const argv0 = process.argv.slice(0, 2)
   const onlyFlag = process.argv.includes('--only')
+  const wlFlag = process.argv.find((x) => String(x).indexOf('--whitelist=') === 0) || ''
   process.argv = argv0.concat(['create', aavid, paramsFile])
   await cmdCreate()
   process.argv = argv0.concat(['publish'])
   await cmdPublish()
-  const wantName = JSON.parse(fs.readFileSync(paramsFile, 'utf8')).planName
+  const wantName = wlPlanName(JSON.parse(fs.readFileSync(paramsFile, 'utf8')).planName)
   // 用户 2026-11-25 要求：发布后立刻按计划名搜新计划，没出现就 2s 后重搜（只等网络/加载延迟，不空等固定秒数）
   await sleep(800)
   const page = await connectFor(aavid)
   await page.eval(INJECT)
   await openList(page, aavid)
-  await dismissBubbles(page)
   mark('list-ready')
-  let newId = null, rowText = ''
-  for (let i = 0; i < 1 && !newId; i++) {
-    const hit = await searchByName(page, wantName)
-    rowText = await page.eval('(() => { const trs=[...document.querySelectorAll("tbody tr")].filter(r=>(r.innerText||"").indexOf("ID：")>=0); return trs.length ? trs[0].innerText.replace(/\s+/g," ").trim() : "" })()')
-    const m = String(rowText).match(/ID[:：]\s*(\d{10,})/)
-    if (hit && m) newId = m[1]
-    else { mark('new-plan-retry', i + ' ' + String(rowText).slice(0, 50)); await sleep(2000) }
+  let pick = null, lastErr = null;
+  for (let i = 0; i < 2 && !pick; i++) {
+    try { pick = await openRowByName(page, wantName) } catch (e) { lastErr = e; mark('new-plan-retry', i + ' ' + String(e.message).slice(0, 60)); await sleep(2000) }
   }
-  if (!newId) throw new Error('发布后拿不到新计划 ID（按名字搜也没有）')
-  if (String(rowText).indexOf(wantName) < 0) throw new Error('搜到的不是刚建的计划（行=' + String(rowText).slice(0, 60) + ' 期望=' + wantName + '）')
-  mark('new-plan', newId + ' ' + wantName)
-  process.argv = argv0.concat(onlyFlag ? ['materials', aavid, newId, paramsFile, '--only'] : ['materials', aavid, newId, paramsFile])
+  if (!pick) throw new Error('发布后按名字搜不到新计划（' + String((lastErr && lastErr.message) || '').slice(0, 120) + '）');
+  const newId = pick.id;
+  mark('new-plan', newId + ' ' + wantName);
+  const matArgs = onlyFlag ? ['materials', aavid, newId, paramsFile, '--only', '--row-ready'] : ['materials', aavid, newId, paramsFile, '--row-ready'];
+  if (wlFlag) matArgs.push(wlFlag);
+  process.argv = argv0.concat(matArgs);
   await cmdMaterials()
 }
 
@@ -605,6 +820,7 @@ async function cmdPublish() {
   let page;
   try { page = await connect('create-ad') } catch (e) { page = await connectFor(aavid) }
   await page.eval(INJECT);
+  await sweepBubbles(page, 'publish');
   await page.eval('__qc.clickText("发布计划")');
   const dlg = await wait(page, '/确认发布/.test(__qc.text())', 8000);
   if (!dlg) throw new Error('发布确认框未出现');

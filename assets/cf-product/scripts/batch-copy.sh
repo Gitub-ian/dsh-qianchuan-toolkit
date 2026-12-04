@@ -76,7 +76,11 @@ while IFS= read -r line || [ -n "$line" ]; do
     fi
   fi
   echo "STEP-DELETE $ID"
-  "$NODE" "$S/copy.mjs" delete "$AAVID" "$ID" "$TOKEN" >> "$LOG" 2>&1 || fail "delete 失败（计划未删或未唯一命中，见 $LOG）"
+  if [ "$MODE" = "auto" ]; then
+    "$NODE" "$S/copy.mjs" delete "$AAVID" "$ID" "$TOKEN" --batch >> "$LOG" 2>&1 || fail "delete 失败（计划未删或未唯一命中，见 $LOG）"
+  else
+    "$NODE" "$S/copy.mjs" delete "$AAVID" "$ID" "$TOKEN" >> "$LOG" 2>&1 || fail "delete 失败（计划未删或未唯一命中，见 $LOG）"
+  fi
   echo "DELETE-OK $ID"
   METRIC=""
   if [ -f "$PARAMS" ]; then

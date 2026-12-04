@@ -1,5 +1,84 @@
 # 更新日志
 
+## 1.1.3（2026-12-04）
+
+- 「已在目标行」判定分两档（用户 2026-12-04 定：只放宽新计划加素材，确认删除不动）：新计划加素材用**宽松判定**（表格只有 1 行且含目标计划 ID 即可，不看搜索框里是名称还是 ID），避免「按名字定位成功 → 加素材时又退回按 ID 重搜」多一次整页加载；`confirm` / `delete` 仍用**严格判定**（搜索框值必须等于计划 ID）防误删。
+## 1.1.2（2026-12-04）
+
+- 复制链路少搜索（用户 2026-12-04 定）：capture 搜过一次后，`confirm` 与 `delete` 复用当前界面那一行，不再重复搜索（日志 `confirm-reuse` / `delete-reuse`）；单条复制全程只搜 2 次（原计划 + 新计划名）。
+- 确认单有效期 30 分钟 → **5 分钟**；超时不报错，自动 reload + 重搜后继续删（`receipt-stale`）。
+- 批量删除免人工确认：`delete --batch`（`QC_BATCH=1` 同效），`batch-copy.sh --auto` 自动带上；删除仍在同一界面完成，只保留「当前行 ID 校验」。
+- 新计划只按名字搜一次：多条同名候选精确匹配后取最新一条并截图 `qc/newplan-multi-<ts>.png`，日志 `new-plan-pick`；`materials --row-ready` 直接复用该行，不再按 ID 二次搜索。
+- `materials` 第 2 个参数支持计划名称；`delete`/`confirm` 参数加数字 ID 校验，`materials` 误传 `*.json` 直接报用法错误。
+## 1.1.1（2026-12-04）
+
+- 复制计划时同步在投素材库（用户 2026-12-04 定）：`copy.mjs materials`（含 `all` 一条龙）提交成功后，把本轮每个抖音号读到的全部卡片写 `$QC_WORKDIR/align/matlib/plan-<新计划ID>.json`，与 `newmat.mjs` 同一格式，回执打 `LIB-SYNC plan= awemes= cards= sel= prev= added= removed=`；`QC_MATLIB_OFF=1` 关闭。
+- 新增 `assets/cf-product/scripts/matlib.mjs`：素材库写入器，按抖音号合并（本次读到的号覆盖，没读到的号保留），diff 只在本次读到的号范围内比较，避免误判删除。
+- `pick-all.mjs` 卡片读取新增「是否已勾选」与抖音号 UID，随结果返回 `matlib.awemes`。
+## 1.1.0（2026-12-04）
+
+### 技能改名与合并
+
+- `qianchuan-plan-copy` 更名为 `qianchuan-cf-product`「乘方推商品」，目录 `assets/plan-copy/` → `assets/cf-product/`。
+- `qianchuan-material-align`（素材上传对齐查验）整体并入 `qianchuan-cf-product`：`snapshot.mjs / snap2records.mjs / db.mjs / align.mjs / xlsx.mjs` 移到 `assets/cf-product/scripts/`，两份 references 改名为 `06-匹配规则与字段口径.md`、`07-在投素材库与快照.md`。一个技能装三件事：计划复制 / 补素材 / 素材核对；`lib/index.js` 的 `SKILLS` 由三条改为两条。
+- `whitelist.mjs` 的 `readXlsx` 导入从 `../../material-align/scripts/xlsx.mjs` 改为同目录 `./xlsx.mjs`。
+
+### 素材库表单随补素材自动同步（新）
+
+- `newmat.mjs` 每读完一个抖音号的卡片，就把该计划的**全部卡片**（视频ID / 抖音号UID / 标题 / 发布时间 / 是否已勾选）覆盖写进 `align/matlib/plan-<计划ID>.json`，与上一版按视频ID比对，打印 `LIB-SYNC plan= awemes= cards= sel= prev= added= removed=`。写的是全量集合而不是「本次补的几条」，所以用户手工加/删的素材也会同步（自动 prune）。
+- 新增 `scripts/matlib-xlsx.mjs`：读 `align/matlib` 导「素材库表单-<日期>.xlsx」（素材明细 / 计划汇总 / 说明），回执 `MLIB files= plans= mats= sel= out=`。
+
+### 白名单逐条明细
+
+- `pick-all.mjs` 白名单模式逐条打印 `WL-DETAIL {aweme, vid, publish, why, title}`（`why` = `wl` 白名单命中 / `recent` 近 7 天），`WHITELIST` 回执新增 `detail` 与 `dupDetail`，复制完可以直接回报勾了哪几条、发布时间是多少。
+
+### 文档
+
+- `assets/cf-product/SKILL.md` 重写头部：三个功能表、三个表单（素材数据表 / 白名单表单 / 素材库表单）与同步规则；新增「素材库表单自动同步（1.1.0+）」与「素材核对（原 qianchuan-material-align）」两节；脚本表补齐 matlib-xlsx / snapshot / snap2records / db / align / xlsx。
+- README / locale/zh.json / docs/DETAIL.md 同步为两个技能（live-control + cf-product）。
+
+## 1.0.50（2026-12-04）
+
+### 复制默认白名单模式
+
+- `copy.mjs` 未传 `--whitelist` / `QC_WHITELIST` 时，自动取 `$QC_WORKDIR/align/` 下最新的 `whitelist-*.json`（日志 `whitelist … auto=1`）。
+- 仍可用 `--whitelist=FILE` 指定名单；`QC_WL_OFF=1` 或 `--no-whitelist` 回到全选模式。
+
+### 白名单模式新建计划名统一加 bmd
+
+- `copy.mjs create/all` 新增 `wlPlanName()`：白名单模式（默认）新建计划名末尾追加 `bmd`（如 `唇精华&Sissy--1204bmd`），`QC_WL_OFF=1` 时不加。
+
+## 1.0.49
+
+- **白名单同名标题只勾一张**（用户 2026-12-04 要求）：同一条创意多次上传，卡片标题完全相同，原逻辑会把它们全部勾上。现在 `pick-all.mjs` 的白名单勾选改成两段式：先把当前抖音号下的卡片全部读出来（只读不点），同标题的多张卡里只留「`createtime`（视频发布时间）与白名单「素材创建时间」最接近」的那一张，其余打印 `SKIP-DUP` 跳过；差值相同取 itemid 较大者。近 7 天命中且不在白名单的卡仍全勾。
+- `whitelist.mjs` 产物 `titles[].cts` 记录同标题在素材数据库里的全部素材创建时间；`copy.mjs` 读白名单时解析成毫秒 `ctMap` 交给勾选逻辑；`WHITELIST` 回执新增 `dupSkipped`。
+
+## 1.0.48
+
+- **素材添加两种模式：全选（默认）/ 白名单**（用户 2026-12-04 要求）：
+  - 新增 `scripts/whitelist.mjs`：从素材数据库 xlsx 抽白名单（默认口径「1小时净成交 综合营销ROI > 1.5」；近 7 天单独判定，不进白名单），产物 `align/whitelist-<日期>.json`，回执 `WL-BUILD rows= withRoi= wl= titles= dup=`。
+  - `pick-all.mjs` 新增 `selectByWhitelist()`：逐号读卡片属性（`itemid / title / createtime / authoruid`），只勾「标题命中白名单」或「发布时间在近 N 天内」的卡；已选中的卡不重复点（卡片是开关式）。
+  - `copy.mjs materials|all --whitelist=<json>` 透传；不传即全选。`QC_WL_DRYRUN=1` 只勾不提交，便于干跑。
+- **修复：素材提交假成功**（用户 2026-12-04 实测指出）：原逻辑勾完直接盲点「确定」并把 submitted 记成 true；若当时停在 0 勾选的抖音号，「确定」是灰的，点了不生效、弹窗仍开着，计划里一条素材都没进去。现在提交前从勾选记录里挑「已选最多」的抖音号切过去，校验「已选择 N/200」N>0 且按钮 enabled 才点，轮询弹窗真关闭（最多 14s）才算成功，否则打印 `SUBMIT-FAIL`。
+- **每个步骤入口先清气泡**（用户 2026-12-04 要求：进入新界面或刷新后先处理弹窗）：新增 `sweepBubbles(page, where)`，接在 nav-done / page-ready / 切视图 / 每次搜索前 / 列表就绪 / 抽屉素材 tab / 「添加视频」弹窗打开 / 发布前；单次全量扫描实测约 15ms，只有真点到气泡才多花 700ms，结束时打印 `bubbles` 统计（sweeps / found / ms）。
+
+## 1.0.47
+
+- **`capture.mjs` 默认不再统计素材清单（用户 2026-12-04 要求）**：素材全选时原计划「共 N 个视频」的统计没有用处，进详情抽屉读清单还容易超时；现在只在带 `--only`（或 `QC_MAT_LIST=1`）时才读 `materialsList`，全选复制直接跳过，`params.materialsList` 为空、SUMMARY 的 `mat` 显示 `skip`。
+## 1.0.46
+
+- **新增 `clearBlockers()`：切口径/填表前先清非必要气泡与确认框（用户 2026-12-04 要求）**。实测两种 aurora 弹层会吞掉真实鼠标点击：
+  - P4「确定要切回1小时净成交综合营销ROI目标吗？」阻断确认框（`.aurora-qc-modal-wrap` + `.aurora-qc-modal-mask` z=2000）：点「1小时净成交金额」时冒出，遮罩在时 `elementFromPoint` 返回遮罩 → 所有点击无效；处理＝真实鼠标点「再用用看」保持当前口径。
+  - P5「切换成「24小时净成交金额」后…」引导气泡：锚在单选上方、底边贴着单选区，移开鼠标即收起。
+  - 接入点：`ensureMetric24` 开头（日志 `metric24-blockers`）、重试前、以及填表前（ROI/预算之前）；原 `dismissBubbles`（火萤 P1/P3）保持不变。
+- docs：`references/05-弹窗清单.md` 新增 P4/P5 两节；工作区 AGENTS.md 弹窗清单同步登记。
+## 1.0.45
+
+- **新增 `assets/material-align/scripts/snapshot.mjs`：在投素材快照（只读）**。遍历账户「投放中」计划，逐个搜 ID → 开详情 → 素材 tab → 逐页读卡片（素材ID/昵称/抖音号/发布时间/文案）→ 关抽屉；不勾选、不点确定、不改任何计划。支持 `--plan` / `--queue` / `--skip` 断点续跑，产物 `align/snapshots/snap-<时间>.jsonl`。
+- **新增 `assets/material-align/scripts/snap2records.mjs`**：快照 JSONL → `align/snap-records/records-snapshot-<aavid>.csv`，让 `db.mjs` 零改动即可把「在投素材」并入数据库。
+- **核对口径升级为两层证据**：在投素材库（计划里现存的，谁加的都算）+ 历史加投流水。实测同一张 70 行表，纯历史库 29 已添加 / 41 未找到，加在投库后 44 / 26。
+- **修 100+ 素材计划读不完的问题**：素材弹窗翻页从「页面内一次 eval 跑完所有页」改为「Node 侧分页、每次 eval 只解析一页」，避免单次 eval 超 240s 被判 CDP 超时；搜索回车改用 JS `KeyboardEvent`（`Input.dispatchKeyEvent` 不触发 React 搜索）。
+- docs：SKILL 新增「第一步半：建/更新在投素材库」、三个关键、结论口径与常见坑；`references/02-在投素材库与快照.md` 记录快照口径、字段正则与实测数据。
 ## 1.0.44
 
 - **新增「一条一条依次复制」脚本 `assets/plan-copy/scripts/batch-copy.sh`**（2026-12-03 用户要求）：

@@ -1,11 +1,48 @@
-# 千川乘方「复制计划」技能包
+# 千川乘方「推商品」技能包（计划复制 / 补素材 / 素材核对）
 
-> **资源位置**：本技能的资源基目录下有 `scripts/`（cdp.mjs、copy.mjs、capture.mjs、gen-batch11.mjs、pick-all.mjs、notify-media.mjs、start-qc.cmd、start-qc-copy.cmd）与 `references/`（完整手册、界面结构、弹窗处理、浏览器会话）。其中 `cdp.mjs` 是**手动批处理执行器**（`node cdp.mjs batch.json`），巡航库是另一个技能里的 `../live-control/scripts/cdp-lib.mjs`，两者分工不同、不要互相 import。下文出现的 `scripts/xxx.mjs` 都相对这个基目录；截图与记录可以写到任意工作目录，建议统一放一个 `qc/` 目录。
+> **资源位置**：本技能的资源基目录下有 `scripts/`（`copy.mjs` 复制一条龙、`capture.mjs` 抓参、`pick-all.mjs` 勾素材、`whitelist.mjs` 白名单、`newmat.mjs` 补素材、`matlib-xlsx.mjs` 素材库表单、`batch-copy.sh` 批量、`snapshot.mjs`/`snap2records.mjs`/`db.mjs`/`align.mjs`/`xlsx.mjs` 素材核对、`notify-media.mjs`、`readmat.mjs`、`gen-batch11.mjs`、`cdp.mjs`、`start-qc*.cmd`）与 `references/`（01 完整手册 / 02 界面结构 / 03 弹窗处理 / 04 浏览器会话 / 05 弹窗清单 / 06 匹配规则与字段口径 / 07 在投素材库与快照）。巡航库是另一个技能里的 `../live-control/scripts/cdp-lib.mjs`，两者分工不同、不要互相 import。下文出现的 `scripts/xxx.mjs` 都相对这个基目录；截图与记录可以写到任意工作目录，建议统一放一个 `qc/` 目录。
 >
 > **运行环境**：Windows 或 macOS；Microsoft Edge / Google Chrome 任一（巡航用 `9222`，复制用 `9223` 独立实例，互不干扰）；Node 18+，脚本零第三方依赖。**不要假设用户用的是哪个浏览器、哪个 profile、哪个千川账户**——1.1 和 1.2 会先探测再动手。
 
 按本文件逐步执行，不需要重新探索界面。**所有坐标都是 CSS 像素**（截图坐标 ÷ devicePixelRatio）。
 
+## 三个功能（一个技能装三件事）
+
+| 功能 | 用户怎么说 | 主脚本 | 看哪一节 |
+|---|---|---|---|
+| 计划复制 | 复制这条计划 / 重建计划 / 改 ROI 后复制 / 批量复制 | `copy.mjs`（search/confirm/delete/all/materials）、`batch-copy.sh` | 第 2 节「六阶段流程」 |
+| 补素材 | 新素材添加 / 把新发布的视频补进在投计划 | `newmat.mjs scan\|apply` | 「新发布素材自动加投」 |
+| 素材核对 | 这条视频加了没 / 对齐表查一下 / 素材有没有漏加 | `align.mjs` + `db.mjs` + `snapshot.mjs` | 「素材核对」 |
+
+三个功能共用一套浏览器会话（9223）与同一个工作目录（`QC_WORKDIR`，默认当前目录）：加投流水写 `$QC_WORKDIR/newmat/`，素材库/白名单/报表写 `$QC_WORKDIR/align/`，确认单与截图写 `$QC_WORKDIR/qc/`。
+
+## 三个表单（数据文件）
+
+| 表单 | 谁产生 | 落在哪 | 用途 |
+|---|---|---|---|
+| 素材数据表 | 用户从千川导出 `.xlsx` | 用户给路径 | `whitelist.mjs build` 的输入（素材ID / 创建时间 / 视频名称 / ROI / 消耗） |
+| 白名单表单 | `whitelist.mjs build` | `align/whitelist-<日期>.json` | 复制时只勾「白名单命中 或 近 7 天发布」的素材 |
+| 素材库表单（在投素材库） | `newmat.mjs`（补素材时自动全量重刷）＋ `snapshot.mjs`（全账户只读快照） | `align/matlib/plan-<计划ID>.json` → `matlib-xlsx.mjs` 导 `素材库表单-<日期>.xlsx` | 核对「这条视频是否已在某条在投计划里」；收录用户手工加进计划的素材 |
+
+> **素材库表单必须跟补素材同步更新（1.1.0+）**：`newmat.mjs` 每读完一个抖音号的卡片，就把该计划**全部卡片**（视频ID / 抖音号UID / 标题 / 发布时间 / 是否已勾选）覆盖写进 `align/matlib/plan-<id>.json`，并按视频ID与上一版比对打印 `LIB-SYNC … added= removed=`。写的是全量集合而不是「本次补的几条」，所以用户手工加/删的素材也会同步（自动 prune）。导表：`node scripts/matlib-xlsx.mjs`。
+
+## 少搜索的复制链路（1.1.2+）
+
+用户 2026-12-04 定：同一条计划不要反复搜。一次复制全程只搜 **2 次**：原计划 1 次、新计划名 1 次。
+
+| 阶段 | 行为 | 日志标记 |
+|---|---|---|
+| capture | 搜 ID → 开详情抽屉读参数 → 关抽屉，**页面停在这一行** | `nav-done` / `search-hit` |
+| confirm | **不再搜索**，只校验当前行 + 截图 + 出 TOKEN | `confirm-reuse skip-extra-search` |
+| delete | **同一界面直接删**（校验当前行 ID） | `delete-reuse skip-extra-search` |
+| delete（超时） | 确认单超 5 分钟或行不在了 → 自动 reload + 重搜再删 | `receipt-stale` |
+| delete（批量） | `--batch` / `QC_BATCH=1`：不需要人工确认，直接删；`batch-copy.sh --auto` 自动带上 | `receipt-skip batch` |
+| all → materials | 发布后**只按新计划名搜一次**，搜到即用该行开抽屉加素材 | `new-plan-pick` / `row-ready skip-search` |
+
+- 多候选（同名计划）：精确匹配后按创建时间倒序取最新一条，并截图 `qc/newplan-multi-<时间戳>.png` 留证；日志 `new-plan-pick {"cands":n,"picked":"ID","why":"newest"}`。
+- `materials` 第 2 个参数也接受**计划名称**（非纯数字即按名字开），`--row-ready` 表示「当前界面已经是目标行，别再搜」。
+- 参数防呆：`delete`/`confirm` 的数字 ID 校验；`materials` 第 2 个参数误传 `*.json` 会直接报用法错误（此前曾把 params 路径当计划 ID 敲进搜索框）。
+- 1.1.3+：新计划加素材的「已在目标行」判定**放宽**（表格只 1 行且含该计划 ID 即可，不看搜索框里是名称还是 ID）；`confirm` / `delete` 保持**严格判定**（搜索框必须等于计划 ID）防误删。
 ## 最高级铁律 3 条（违反 = 严重事故）
 
 **铁律 1｜遇到问题：截图 + 分析 + 尝试处理，3 分钟封顶**
@@ -39,7 +76,7 @@
 | 截图发确认 | `node scripts/copy.mjs confirm <aavid> <计划ID>` | 用户收到「名称 + ID + 截图」并明确回复「删」 |
 | 删计划 | `node scripts/copy.mjs delete <aavid> <计划ID> <确认单TOKEN>` | TOKEN 取 `confirm` 的输出；无单 / 超 30 分钟 / TOKEN 不符 / 截图丢失会被直接拒绝；通过后 toast「删除成功」+ 列表「共 0 条计划」 |
 | 新建计划（含发布） | `node scripts/copy.mjs create <aavid> qc/params-<计划ID>.json` | 内部自动执行「发布计划」并回列表抓新计划 ID；回读 商品 / 抖音号数 / ROI / 预算 一致 |
-| 搜新名 → 详情加素材 | `node scripts/copy.mjs materials <aavid>` 或 `node scripts/pick-all.mjs "号1,号2,"` | 每号已选数 = 该号主页素材数 |
+| 搜新名 → 详情加素材 | `node scripts/copy.mjs materials <aavid> <新计划ID> qc/params-<原ID>.json`（默认白名单；`QC_WL_OFF=1` 全选） | 回执 `materials-applied ok` + `submitted:true`（脚本自动切到有勾选的号再点确定） |
 | 点「确定」 | —— | 完成，汇报 ID / 名称 / 参数 / 回执，**不再动作** |
 
 删除确认单 30 分钟失效；`delete` 没有有效确认单会直接拒绝。素材按一波流：一个弹窗、全号从上到下勾完、只点一次「确定」。
@@ -312,7 +349,10 @@ node scripts/gen-batch11.mjs "ID1,ID2,ID3,ID4" batch.json && node scripts/cdp.mj
 // D7 读新计划 ID：点商品自选 → 用计划名搜 →「共1条」→ 行内 ID：xxx
 ```
 
-### E. 素材（逐号全选抖音主页素材）
+### E. 素材（全选 / 白名单两种模式）
+
+> 模式：默认白名单（自动取 align/whitelist-*.json 最新一份，只勾白名单或近 7 天发布的卡）；`QC_WL_OFF=1` 回到全选。白名单模式新建计划名自动加 `bmd` 后缀（1.0.50+）。
+> 铁律（2026-12-04 用户实测）：提交前必须停在有勾选的抖音号下，「确定」才可点；脚本已自动切到勾选最多的号并校验按钮可点、弹窗真关闭才算提交成功。
 
 1. 点计划名开抽屉（URL 出现 adId）→ 素材 tab（JS click）→ `clickText "添加视频" exact`
 2. 判定弹窗已开：页面文本匹配 `/已选择 \d+\/200/`
@@ -333,7 +373,7 @@ node scripts/pick-all.mjs "抖音号名1,抖音号名2,...,抖音号名N"
 
 5. 核对：`match(/共\s*(\d+)\s*个视频/)`，等于各号主页视频数之和即通过。
 
-> 素材口径：**全选抖音主页视频，不剔除「已删除」**（投产差的由用户后续处理）。素材数比原计划多属正常 —— 原计划数字是「投放中」筛过的。
+> 素材口径：默认**白名单模式**（只勾白名单 + 近 7 天发布，见下文「素材模式」）；`QC_WL_OFF=1` 时全选抖音主页视频、不剔除「已删除」。素材数比原计划多属正常 —— 原计划数字是「投放中」筛过的。
 
 ---
 
@@ -412,7 +452,8 @@ node scripts/pick-all.mjs "抖音号名1,抖音号名2,...,抖音号名N"
 |---|---|
 | `scripts/cdp.mjs` | 通用 CDP 执行器（所有操作都用它） |
 | `scripts/gen-batch11.mjs` | 抖音号抽屉批量按 ID 搜索 + 勾选（最稳版本） |
-| `scripts/pick-all.mjs` | 添加视频弹窗按抖音号名称逐号全选并提交 |
+| `scripts/pick-all.mjs` | 添加视频弹窗按抖音号名称逐号全选并提交；带 --whitelist 时只勾白名单/近 7 天 |
+| `scripts/whitelist.mjs` | 从素材数据库 xlsx 抽白名单（1小时净成交 ROI > 阈值）→ align/whitelist-<日期>.json |
 | `scripts/capture.mjs` | 按计划 ID 抓参数（详情页抖音号/素材/ROI/预算/商品）→ 生成 `qc/params-<原ID>.json`，供 copy.mjs 直接使用 |
 | `scripts/copy.mjs` | 一条龙：`confirm`（删除前确认单+截图推送）→ `delete <TOKEN>` → `all`（新建+发布+找新ID+加素材）；另有 `create/publish/materials/search/click` 子命令 |
 | `scripts/notify-media.mjs` | 确认图推送 QQ 官方机器人 + 企业微信（copy.mjs confirm 自动调用） |
@@ -420,7 +461,13 @@ node scripts/pick-all.mjs "抖音号名1,抖音号名2,...,抖音号名N"
 | `scripts/start-qc.cmd` | 双击启动调试浏览器（9222 + `%USERPROFILE%\qc-chrome`，巡航实例） |
 | `scripts/start-qc-copy.cmd` | 双击启动**复制专用**调试浏览器（9223 + `%USERPROFILE%\qc-chrome-copy`，与巡航实例物理隔离；首次需单独登录千川） |
 | `scripts/newmat.mjs` | 投放中计划「达人新发布素材」自动加投：近 N 天未勾选的素材逐号补进计划（`scan` 只读 / `apply` 提交，1.0.35+） |
-| `scripts/batch-copy.sh` | 一条一条依次复制：队列文件逐条 capture → confirm → delete → all（含素材全选）；常规模式每条等用户确认，`--auto` 批量模式免确认并逐条推 QQ/企业微信 |
+| `scripts/batch-copy.sh` | 一条一条依次复制：队列文件逐条 capture → confirm → delete → all（素材按默认白名单模式）；常规模式每条等用户确认，`--auto` 批量模式免确认并逐条推 QQ/企业微信 |
+| `scripts/matlib-xlsx.mjs` | 把 `align/matlib/plan-*.json` 导成「素材库表单」xlsx（素材明细 / 计划汇总 / 说明），补素材后跑一次即同步（1.1.0+） |
+| `scripts/snapshot.mjs` | 只读快照：遍历账户「投放中」计划，逐页读素材卡片 → `align/snapshots/snap-<时间>.jsonl`（不勾选、不提交） |
+| `scripts/snap2records.mjs` | 快照 JSONL → `align/snap-records/records-*.csv`，供 `db.mjs` 并入在投素材库 |
+| `scripts/db.mjs` | 建/更新素材库：`build`（读 records-*.csv → `align/db.json`）/ `stats` |
+| `scripts/align.mjs` | 对「素材上传对齐表」逐行判定已添加/未添加，出三 sheet 报表 |
+| `scripts/xlsx.mjs` | 零依赖 xlsx 读写（readXlsx / writeXlsx），白名单表单与素材库表单共用 |
 
 > **落盘位置**：确认单与删除前截图写在 `$QC_WORKDIR/qc/`（`QC_WORKDIR` 不设时用当前工作目录）。`confirm` 与 `delete` 必须在同一目录/同一 `QC_WORKDIR` 下执行，否则 delete 会以「没有确认单」拒绝；跨会话协作时两边各自指向自己的工作区即可，互不弹授权。
 
@@ -452,7 +499,7 @@ node scripts/copy.mjs all     1860422794525708 qc/params-1880459534529783.json
 
 > 进列表 → 点商品自选 → 搜 ID 得「共1条」→ 点计划名抓参数 → 存档 → **单条截图 + 等确认** → 删 → nav 新建页 → 商品 → 抖音号 → ROI/预算/计划名 → 发布 → 点计划名 → 素材全选 → 核对数字 → 归档汇报。
 
-更多细节见 `references/01-完整操作手册.md`（536 行完整版）、`references/02-新建界面结构.md`、`references/03-弹窗处理.md`、`references/04-浏览器会话.md`。
+更多细节见 `references/01-完整操作手册.md`（536 行完整版）、`references/02-新建界面结构.md`、`references/03-弹窗处理.md`、`references/04-浏览器会话.md`、`references/05-弹窗清单.md`（气泡/确认框登记表）、`references/06-匹配规则与字段口径.md`、`references/07-在投素材库与快照.md`。
 ## 只勾原计划素材（--only，1.0.32+）
 
 - 抓清单：capture.mjs 会写 params.materialsList（每条含 素材ID / 文案 / 抖音号名 / 抖音号ID）；已删除的计划加 --deleted 先筛「已删除」再搜 ID。
@@ -480,3 +527,151 @@ node scripts/copy.mjs all     1860422794525708 qc/params-1880459534529783.json
 - 状态目录 `$QC_WORKDIR/qc/batch/<队列名>/`：`<计划ID>.log` / `.token` / `.done`、`results.tsv`、`failed.txt`；已 done 的跳过，失败停在当条（`BATCH-FAIL`）不跳过。
 - `all` 若因「按名搜断行」中断但日志已有 `new-plan`，batch 自动补跑 `materials`，以 `materials-applied ok` 为准。
 - `--dry` 只跑 capture，验证队列与状态目录。
+
+## 素材模式：全选 / 白名单（1.0.48+）
+
+- 默认白名单（1.0.50+）：`node scripts/copy.mjs all <aavid> <params.json>` 不传 `--whitelist` 也自动取 `$QC_WORKDIR/align/whitelist-<日期>.json` 最新一份；只想全选时加 `QC_WL_OFF=1`（或 `--no-whitelist`），即每个号主页视频全勾。
+- 白名单：先建库再复制——
+
+```bash
+node scripts/whitelist.mjs build <素材数据库.xlsx> --roi=1.5 --days=7   # 产出 align/whitelist-<日期>.json
+node scripts/copy.mjs materials <aavid> <新计划ID> <params.json> --whitelist=align/whitelist-<日期>.json
+node scripts/copy.mjs all <aavid> <params.json> --whitelist=align/whitelist-<日期>.json
+```
+
+- 勾选规则：卡片标题归一化后完全命中白名单标题，或卡片 createtime 在近 N 天（默认 7）内；两者任一即勾。
+- 同名标题（同一条创意多次上传）：只勾「创建时间与白名单最接近」的那一张（1.0.49+），其余打 `SKIP-DUP` 跳过。
+- 默认模式（1.0.50+）：不传 `--whitelist` 也走白名单，自动取 `$QC_WORKDIR/align/whitelist-<日期>.json` 最新一份；`QC_WL_OFF=1` 或 `--no-whitelist` 回到全选。
+- 命名（1.0.50+）：白名单模式新建的计划名统一加 `bmd` 后缀（如 `唇精华&橙子--1204bmd`），便于和全选模式建的区分。
+- 素材库同步（1.1.1+）：复制或单独 `materials` 提交成功后，自动把本轮各抖音号读到的全部卡片写 `$QC_WORKDIR/align/matlib/plan-<新计划ID>.json`（与 `newmat.mjs` 同格式，回执 `LIB-SYNC`）；`QC_MATLIB_OFF=1` 关闭。
+- 干跑：`QC_WL_DRYRUN=1` 只勾不点确定（验证名单，不提交）。
+- 回执：`WHITELIST`（titles / hit / miss / clicked / dry）+ `SUBMIT-TAB`（tab / sel / btn）。
+- 口径提醒：卡片上的 `itemid` 是抖音视频ID，与千川素材ID不是同一体系，别拿素材库的素材ID去对卡片；标题才是桥。
+
+## 每步清气泡（1.0.48+）
+
+- `sweepBubbles(page, where)` 在每个入口扫一遍火萤气泡（P1 / P1 变体 B / P3），命中就真实鼠标点掉；单次扫描约 15ms。
+- 覆盖点：nav / page-ready / tabs / search-n / search-name / mat-drawer / popup / publish；列表就绪由 openList 的 sweep 覆盖。
+- 结束打印 bubbles 统计；found>0 说明这次真的关掉过气泡。
+
+
+## 素材库表单自动同步（1.1.0+）
+
+- 写入时机：`newmat.mjs scan|apply` 每条计划读完所有抖音号卡片后（提交前）就写，**本次没有候选也会写** → 扫一遍即刷新库。
+- 文件：`$QC_WORKDIR/align/matlib/plan-<计划ID>.json`，结构 `{planId, planName, aavid, syncedAt, source, awemes:[{name, cards:[{vid,uid,title,ct,sel}]}], diff:{prev,added,removed,cards,sel}}`。`vid` 是抖音视频ID（卡片 `itemid`），不是千川素材ID；`sel=1` 表示该素材已勾选在计划里。
+- 回执：`LIB-SYNC plan=… awemes=… cards=… sel=… prev=… added=… removed=…`。`added` 包含用户手工新加的素材，`removed` 是已从计划里去掉的。
+- 导表：
+
+```bash
+node scripts/matlib-xlsx.mjs                 # align/matlib → align/素材库表单-<日期>.xlsx
+node scripts/matlib-xlsx.mjs --out=xxx.xlsx  # 指定输出
+```
+
+三张 sheet：素材明细（计划ID / 计划名称 / 抖音号 / 视频ID / 抖音号UID / 素材标题 / 发布时间 / 是否已勾选 / 同步时间）、计划汇总（计划ID / 计划名称 / 抖音号数 / 素材数 / 已勾选数 / 新增 / 移除 / 上次同步）、说明。
+- 与快照的分工：newmat 只能刷「本轮跑过的计划」；要覆盖账户全部在投计划（含没跑补素材的），用 `snapshot.mjs` 全量快照，再 `snap2records.mjs` + `db.mjs build` 并入核对库。
+
+---
+
+## 素材核对（原 `qianchuan-material-align` 技能，1.1.0 起并入）
+
+### 一句话用途
+
+用户给一张「素材上传对齐表」（列：日期 / 视频链接 / 达人昵称 / 带货产品 / 品牌 / 处理情况），要求核对**每一条素材到底有没有加投进计划**——本技能逐行输出「已添加 / 未添加」，已添加的给出命中计划 ID、计划名称、添加时间。
+
+触发说法：「素材上传对齐检查」「核对这批素材有没有加到计划」「对齐表查一下」「这条视频加了没」「素材有没有漏加」。
+
+### 三个关键（整套逻辑就这三条，别偏离）
+
+1. **历史加投记录 = 数据库。** 每次走「新发布素材自动加投」（`scripts/newmat.mjs`）都会往 `$QC_WORKDIR/newmat/records-<aavid>.csv` 追加一行（计划ID、计划名称、抖音昵称、素材标题、发布时间、添加时间），并把该计划的真实素材集合写进 `align/matlib/plan-<id>.json`（素材库表单，1.1.0+）。这些记录累积起来就是比对基准。**记录断了，核对就失效**——所以每跑完一批加投，顺手 `db.mjs build` 一下、`matlib-xlsx.mjs` 导一次表。
+2. **判据 = 「抖音昵称 + 视频文案片段」是否命中数据库。** 抖音分享口令里 `【xxx的作品】…文案…https://v.douyin.com/…` 这一段就是文案片段；用「同一昵称 + 文案前缀一致」判定同一条视频。
+   **不要用抖音作品ID（aweme_id）去对千川素材ID**——两者不是同一体系，用户已明确否决（2026-12-02）。
+
+3. **在投素材库 = 第二份证据（2026-12-04 起）。** 历史记录只能证明「我们加过」，证明不了「计划里本来就有」。`snapshot.mjs` 把账户全部在投计划的素材逐条读下来存成本地快照（`align/snapshots/*.jsonl` → `align/snap-records/records-*.csv`），再一起进数据库：命中在投库 = 这条视频确实躺在某个在投计划里（不管谁加的）；只在历史库命中 = 我们加过但现不在投；两层都没有才是「未添加」。实测同一张 70 行表，只查历史库 29 已添加，加在投库后 44 已添加。
+
+### 前置条件
+
+| 项 | 说明 |
+|---|---|
+| Node | 18+，零依赖 |
+| 工作目录 | `QC_WORKDIR`（默认当前目录），记录库默认读 `$QC_WORKDIR/newmat`，数据库与结果默认写 `$QC_WORKDIR/align` |
+| 历史记录 | 至少有一个 `records-*.csv`；没有就先跑加投再把记录放进来 |
+| 对齐表 | `.xlsx`，第一张有数据的表；表头需含「日期 / 视频链接 / 达人昵称 / 带货产品」等列名（按名找列，找不到按固定位置兜底） |
+
+### 第一步：建/更新数据库
+
+```bash
+node scripts/db.mjs build                     # 读 $QC_WORKDIR/newmat/records-*.csv
+node scripts/db.mjs build --records=D:/a,D:/b  # 追加别的记录目录（逗号分隔）
+node scripts/db.mjs stats                      # 看规模：条数/计划数/号数/时间范围
+```
+
+输出 `$QC_WORKDIR/align/db.json`，结构 `{ builtAt, sources, raw, dup, count, rows:[{addTime,planId,planName,aweme,title,publishTime,mode,src}] }`。
+去重口径：`计划ID + 昵称 + 文案 + 发布时间` 全同视为同一条（同一视频加进多个计划算多条，这是对的）。
+**已知脏数据**：崩溃批次可能写出「点了但没提交」的行；用 `--exclude=<添加时间前缀>` 剔除，例如 `--exclude=2026-12-02T04:38`。
+
+### 第二步：查验
+
+```bash
+node scripts/align.mjs check <对齐表.xlsx> \
+  [--out=结果.xlsx] [--json=结果.json] [--records=DIR] [--db=db.json] \
+  [--exclude=2026-12-02T04:38] [--sim=0.72]
+node scripts/align.mjs report <对齐表.xlsx> --json=结果.json   # 只出数据，不写 xlsx
+```
+
+默认输出 `$QC_WORKDIR/align/对齐核对结果-<日期>.xlsx`。回执行样例：
+
+```
+ALIGN rows=80 added=51 missing=29 db=262 ms=47
+ALIGN-REASONS 文案前缀精确:51
+ALIGN-PRODUCT 绷带水2.0:29/8 控油洁面:9/9 绷带油:13/10 绷带水乳2.0:0/2
+```
+
+### 第一步半：建/更新在投素材库（建议每次都更新）
+
+```bash
+node scripts/snapshot.mjs <aavid> [--plan=计划ID] [--queue=计划ID清单.txt] [--skip=已扫.txt] [--max=N]
+node scripts/snap2records.mjs
+node scripts/db.mjs build --records=$QC_WORKDIR/newmat,$QC_WORKDIR/align/snap-records
+```
+
+- 连 `QC_CDP_PORT`（默认 9223）的千川标签页，只处理「投放中」计划：搜 ID → 开详情 → 素材 tab → 逐页读卡片（素材ID / 昵称 / 抖音号 / 发布时间 / 文案）→ Escape 关抽屉。**只读，不勾选、不点确定。**
+- 速度：单计划 25–110 秒（115 个素材 107 秒）；45 条在投计划全量约 35 分钟。分次跑用 `--skip=已扫ID.txt` 断点续跑。
+- 计划清单：表格翻页控件（`li.aurora-qc-pagination-next`）鼠标点与 JS 点都不翻页，`enumerate` 只能拿首页 10 条 → 用 `--queue`，ID 从 newmat 日志提：`grep -E '^\[[^]]+\] PLAN [0-9]+'`。
+- 产物：`align/snapshots/snap-<时间>.jsonl`（每计划一行，含 materials 全量）+ `.log` + `plans-<时间>.json`。
+
+### 结论口径（看到结果先对这一段，别自己加戏）
+
+| 结论 | 依据（`匹配依据` 列） | 含义 |
+|---|---|---|
+| 已添加 | 文案前缀精确 | 同昵称下存在一条记录，文案以该片段开头 → 最可信 |
+| 已添加 | 文案片段包含 | 片段出现在标题中间（口令把开头截掉了） |
+| 已添加 | 前12字兜底 | 只靠前 12 字命中，**建议抽查** |
+| 已添加 | 相似度 ≥0.72 | 平台改过文案/表情差异，**建议抽查** |
+| 已添加 | 昵称不一致-文案命中 | 文案唯一命中但昵称对不上（改过名/表里填的是抖音号）→ 核对昵称 |
+| 未添加 | （空） | 在投素材库和历史库都没有 → 这条视频确实不在任何在投计划里（但要确认本轮没有漏扫的计划） |
+
+**必须向用户交代的局限**：判据是「这条视频在不在数据库里」，数据库现在有两层——① 在投素材快照（计划里现存素材，谁加的都算）；② 历史加投流水（newmat）。两层都没有才判「未添加」。仍会误判的情形：某计划这轮没扫成功（页面超时 / 搜索不唯一）、或人工刚加还没重跑快照。汇报时要说清本轮扫了哪些计划、漏了哪些。
+
+### 输出文件（三个 sheet）
+
+1. **核对结果**：行号 / 日期 / 达人昵称 / 带货产品 / 品牌 / 视频文案片段 / 核对结论（绿=已添加、红=未添加）/ 匹配依据 / 相似度 / 命中计划ID / 命中计划名称 / 添加时间 / 库内命中标题 / 备注。冻结首行 + 自动筛选。
+2. **未添加清单**：只列未命中的行，附「同号有 N 条记录但都不是这条 / 库里没有该号的任何加投记录」备注。
+3. **统计**：按带货产品、日期、品牌分组的 已添加/未添加/合计。
+
+### 常见坑（都实测过）
+
+- **日期是 Excel 序列号**：单元格可能是数字（如 `46356`），`align.mjs` 自动转 `yyyy-mm-dd`，别手工改表。
+- **同一行重复**：客户表里可能出现同昵称同文案重复两行（实测 R50/R51），两行结论一致，报告里提一句即可。
+- **昵称带 @ 或结尾 ~**：归一化会去掉开头 `@`、结尾 `~`，不影响命中。
+- **昵称填的是抖音号**（纯数字）：库里存的是昵称，会走「昵称不一致-文案命中」分支，结论仍可用但要标注。
+- **完整文案 vs 截断片段**：口令里的片段常被截断成「…」，我们只用前缀，天然匹配；若平台把文案改过（改标点/加话题）走相似度分支。
+- **别把「未添加」直接判成漏加**：先看备注列里同号记录数，再交给用户判断。
+- **素材弹窗翻页别写成单次 eval**：100+ 素材的计划在页面里一次跑完翻页会超过 240s，被 CDP 判超时（看起来像页面卡死）。`snapshot.mjs` 已改成按页分次 eval。
+- **搜索回车必须用 JS `KeyboardEvent`（keyCode 13）**：`Input.dispatchKeyEvent` 不触发 React 搜索，列表不筛。
+- **`--db` 要显式传**：`align.mjs check` 不传 `--db` 会自己重建一份只用 `newmat` 的库，把在投库甩掉（结果会退回 29/41）。
+
+#### 与计划复制的衔接（同一技能内）
+
+- 上游就是同一个技能里的 `scripts/newmat.mjs`（新发布素材自动加投）：它产生 `records-*.csv`（历史流水）与 `align/matlib/plan-*.json`（当前在投集合），两者一起构成核对用的素材库。**不要重复实现加投逻辑。**
+- 本技能只读文件、只产报表，不改任何千川数据。
+

@@ -1,6 +1,6 @@
 # 千川工具箱（DSH 插件）
 
-一个插件带两个技能：`qianchuan-live-control`（直播盯盘 + 一键控量）和 `qianchuan-plan-copy`（乘方计划复制）。
+一个插件带两个技能：`qianchuan-live-control`（直播盯盘 + 一键控量）和 `qianchuan-cf-product`（乘方推商品：计划复制 / 补素材 / 素材核对）。
 
 ## 它解决的问题
 

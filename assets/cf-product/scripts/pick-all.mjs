@@ -47,6 +47,8 @@ async function click(c, x, y) {
   await send(c, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 })
 }
 const getSel = `(()=>{const t=document.body.innerText.replace(/[ \\t]+/g,' ');const m=t.match(/已选择\\s*(\\d+)\\/200/);return m?Number(m[1]):-1})()`
+const modalOpenJs = '(()=>/已选择\\s*\\d+\\/200/.test(document.body.innerText))()'
+const okState = `(()=>{const bs=[...document.querySelectorAll('button')].filter(b=>b.innerText.trim()==='确定'&&b.getBoundingClientRect().width>0);if(!bs.length)return null;const b=bs[bs.length-1];const r=b.getBoundingClientRect();const cls=String(b.className||'');const disabled=!!b.disabled||/disabled/.test(cls)||b.getAttribute('aria-disabled')==='true';return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2),enabled:!disabled,cls:cls.slice(0,60)}})()`
 // 单张卡片是否已选中：1=已选中 0=明确未选中 -1=判断不出（判断不出时不补点，只记账）
 const isSel = (id) => `(()=>{const cands=[...document.querySelectorAll('${CARD}')].filter(x=>(x.querySelector('[itemid]')||x).getAttribute('itemid')===${JSON.stringify(id)});const c=cands.find(x=>{const r=x.getBoundingClientRect();return r.width>=10&&r.height>=10})||cands[0];if(!c)return -1;const SEL=/selected|checked/i,UN=/(un|dis)selected|unchecked|not-selected/i;const cls=(e)=>String(e.className||'');if(SEL.test(cls(c))&&!UN.test(cls(c)))return 1;const cb=c.querySelector('input[type=checkbox],input[type=radio]');if(cb)return cb.checked?1:0;const ac=c.getAttribute('aria-checked');if(ac==='true')return 1;if(ac==='false')return 0;for(const d of c.querySelectorAll('*')){const k=cls(d);if(SEL.test(k)&&!UN.test(k))return 1}return -1})()`
 async function waitSel(c, id, maxMs) { const t0 = Date.now(); let st = await ev(c, isSel(id)); while (st !== 1 && Date.now() - t0 < maxMs) { await sleep(120); st = await ev(c, isSel(id)) } return st }
@@ -55,6 +57,11 @@ const clickTab = (name) => `(()=>{const ls=[...document.querySelectorAll('${NAV}
 // 返回全部去重卡片 id（网格多行、可横向滚动；滚动与命中判定交给 cardPos）
 const listCards = `(()=>{const seen=new Set();const out=[];for(const c of document.querySelectorAll('${CARD}')){const w=c.querySelector('[itemid]')||c;const id=w.getAttribute('itemid');if(!id||seen.has(id))continue;const r=c.getBoundingClientRect();if(r.width<10||r.height<10)continue;seen.add(id);out.push({id,y:Math.round(r.y),x:Math.round(r.x)})}out.sort((a,b)=>a.y-b.y||a.x-b.x);return out.map(o=>o.id)})()`
 const allCards = '(()=>{const out=[];for(const c of document.querySelectorAll("' + CARD + '")){const w=c.querySelector("[itemid]")||c;const id=w.getAttribute("itemid");if(!id)continue;const r=c.getBoundingClientRect();if(r.width<10||r.height<10)continue;const im=c.querySelector("img");const src=im?String(im.src||""):"";const km=src.match(/tos-cn-[^\\/]+\\/([^~?]+)/);out.push([id,String(w.getAttribute("title")||""),km?km[1]:""])}return JSON.stringify(out)})()'
+// 卡片的全部可读属性（标题完整文案 / 发布时间 unix 秒 / 抖音号 uid）——白名单模式按标题+近N天勾选
+const SELJS = '(()=>{const SEL=/selected|checked/i,UN=/(un|dis)selected|unchecked|not-selected/i;const k=(e)=>String(e.className||"");if(SEL.test(k(c))&&!UN.test(k(c)))return 1;const cb=c.querySelector("input[type=checkbox],input[type=radio]");if(cb)return cb.checked?1:0;const ac=c.getAttribute("aria-checked");if(ac==="true")return 1;if(ac==="false")return 0;for(const d of c.querySelectorAll("*")){const kk=k(d);if(SEL.test(kk)&&!UN.test(kk))return 1}return -1})()'
+const cardMeta = '(()=>{const out=[];const seen=new Set();for(const c of document.querySelectorAll("' + CARD + '")){const w=c.querySelector("[itemid]")||c;const id=w.getAttribute("itemid");if(!id||seen.has(id))continue;const r=c.getBoundingClientRect();if(r.width<10||r.height<10)continue;seen.add(id);out.push([id,String(w.getAttribute("title")||""),String(w.getAttribute("createtime")||""),String(w.getAttribute("authoruid")||""),' + SELJS + '])}return JSON.stringify(out)})()'
+const fmtCt = (s) => { if (!s) return ''; const d = new Date(s * 1000); const p = (x) => String(x).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) }
+const normTitle = (s) => String(s == null ? '' : s).replace(/[\s\u00a0#＃]+/g, '')
 const chainInfo = (id) => `(()=>{const c=[...document.querySelectorAll('${CARD}')].map(x=>x).filter(x=>(x.querySelector('[itemid]')||x).getAttribute('itemid')===${JSON.stringify(id)})[0];if(!c)return null;const out=[];let a=c;for(let i=0;i<8&&a&&a!==document.body;i++,a=a.parentElement){const s=getComputedStyle(a);const r=a.getBoundingClientRect();out.push({t:a.tagName,c:String(a.className).slice(0,60),ox:s.overflowX,oy:s.overflowY,sl:a.scrollLeft,sw:a.scrollWidth,cw:a.clientWidth,x:Math.round(r.x),w:Math.round(r.width),tr:s.transform.slice(0,30)})}return out})()`
 // 面板被渲染到视口右侧外（左边界≥innerWidth）时，强制 fixed 定位到屏幕内，避免点不到卡片
 const fixOffscreen = `(()=>{const el=document.querySelector('.main-vmok-plugin-create-material-list');if(!el)return 'nolist';let a=el.offsetParent,tf=null;while(a&&a!==document.documentElement){const s=getComputedStyle(a);if(s.transform&&s.transform!=='none'){tf=a;break}a=a.offsetParent}if(!tf){let p=el.parentElement;while(p&&p!==document.documentElement){const s=getComputedStyle(p);if(s.transform&&s.transform!=='none'){tf=p;break}p=p.parentElement}}if(tf){tf.style.transform='none'}let r=el.getBoundingClientRect();if(!(r.x>=0&&r.x+40<innerWidth)){el.style.position='fixed';el.style.left='320px';el.style.top='60px';el.style.zIndex='99999';el.style.background='#fff';el.style.maxHeight=(innerHeight-90)+'px';el.style.overflow='auto'}const r2=el.getBoundingClientRect();return 'tf='+(tf?String(tf.className).slice(0,42):'none')+' x='+Math.round(r.x)+' -> '+Math.round(r2.x)})()`
@@ -112,8 +119,14 @@ async function selectCards(c, ids) {
 const scrollStep = '(()=>{const roots=[...document.querySelectorAll("[class*=create-material]")];const els=new Set();for(const r of roots){let a=r;for(let i=0;i<8&&a;i++,a=a.parentElement)els.add(a)}let n=0;for(const el of els){if(el===document.body||el===document.documentElement)continue;const rc=el.getBoundingClientRect();if(!rc||rc.width<10)continue;const s=getComputedStyle(el);if((s.overflowX==="auto"||s.overflowX==="scroll")&&el.scrollWidth>el.clientWidth+4){el.scrollLeft=Math.min(el.scrollLeft+Math.round(el.clientWidth*0.8),el.scrollWidth-el.clientWidth);n++}if((s.overflowY==="auto"||s.overflowY==="scroll")&&el.scrollHeight>el.clientHeight+4&&el.clientHeight>200){el.scrollTop=Math.min(el.scrollTop+Math.round(el.clientHeight*0.6),el.scrollHeight-el.clientHeight);n++}}return n})()'
 
 // 供 copy.mjs 复用：在已打开的「添加视频」弹窗里按名单逐个抖音号全选，返回结构化日志
-export async function pickAllOnTarget(target, names, onlyIds, onlyRows) {
+export async function pickAllOnTarget(target, names, onlyIds, onlyRows, wlOpt) {
   const ONLY = Array.isArray(onlyIds) && onlyIds.length ? new Set(onlyIds.map(String)) : null
+  const WL = wlOpt && wlOpt.titles instanceof Set && wlOpt.titles.size ? wlOpt : null
+  const WL_DRY = !!(WL && WL.dry)
+  let wlClicked = 0
+  let wlDup = 0
+  const wlDetail = []
+  const mlibAwemes = []
   const c = await connect(target)
   const modalOpen = await ev(c, `(()=>/已选择\\s*\\d+\\/200/.test(document.body.innerText))()`)
   if (!modalOpen) return { error: '「添加视频」弹窗没开，先点「添加视频」' }
@@ -150,7 +163,19 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows) {
       } catch (e) { console.log('DUMP-ERR ' + String(e.message).slice(0, 80)) }
     }
     let sel = { clicked: 0, retried: 0, skipped: 0, already: 0, unknown: [] }
-    if (ONLY) {
+    if (WL) {
+      const wr = await selectByWhitelist(c, WL, 45000, WL_DRY)
+      sel = { clicked: wr.clicked, retried: 0, skipped: 0, already: wr.already, unknown: [], cards: wr.cardsSeen, hit: wr.hitTitles.length, recent: wr.recent }
+      wlDup += wr.dupSkip || 0
+      for (const d of (wr.detail || [])) wlDetail.push({ aweme: name, id: d.id, title: d.title, ct: d.ct, why: d.why })
+      for (const id of wr.picked) matchedIds.add(String(id))
+      for (const t of wr.hitTitles) matchedTitles.push(t)
+      wlClicked += wr.clicked
+      if (Array.isArray(wr.cards) && wr.cards.length) {
+        mlibAwemes.push({ name: name, cards: wr.cards.map((cd) => ({ vid: String(cd.id), uid: String(cd.uid || ''), title: String(cd.title || ''), ct: Number(cd.ct) || 0, sel: cd.sel ? 1 : 0 })) })
+      }
+      await ev(c, resetScroll)
+    } else if (ONLY) {
       const rowsTab = OROWS.filter((r0) => r0 && typeof r0 === 'object' && (String(r0.aweme || '') === name || String(r0.awemeId || '') === name))
       const rowsUse = rowsTab.length ? rowsTab : OROWS
       if (!rowsTab.length) console.log('FALLBACK-ALL ' + name)
@@ -181,18 +206,134 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows) {
     try { console.log('SRC-OPTS ' + JSON.stringify(await ev(c, '(() => { const es = [...document.querySelectorAll("[class*=select],[class*=Select]")].map((e) => String(e.innerText || "").replace(/[\s]+/g, " ").trim()).filter((t) => t); return es.slice(0, 15) })()'))) } catch (e) { console.log('SRC-OPTS err ' + String(e.message).slice(0, 80)) }
     if (onlyInfo.missingCount) console.log('ONLY-MISSING ' + onlyInfo.missingCount + ' ' + JSON.stringify(onlyInfo.missing))
   }
+  let wlInfo = null
+  if (WL) {
+    const hitSet = new Set(matchedTitles)
+    const miss = [...WL.titles].filter((t) => !hitSet.has(t))
+    for (const d of wlDetail) console.log('WL-DETAIL ' + JSON.stringify({ aweme: d.aweme, vid: d.id, publish: fmtCt(d.ct), why: d.why, title: d.title.slice(0, 60) }))
+    wlInfo = { titles: WL.titles.size, hit: hitSet.size, miss: miss.length, missSample: miss.slice(0, 8).map((t) => t.slice(0, 50)), dry: WL_DRY, clicked: wlClicked, dupSkipped: wlDup, detail: wlDetail }
+    console.log('WHITELIST ' + JSON.stringify({ titles: WL.titles.size, hit: hitSet.size, miss: miss.length, clicked: wlClicked, dupSkipped: wlDup, dry: WL_DRY }))
+  }
   if (DRY) {
     const cx = await ev(c, '(() => { const bs = [...document.querySelectorAll("button")].filter((b) => b.innerText.trim() === "取消" && b.getBoundingClientRect().width > 0); if (!bs.length) return "NOCANCEL"; const r = bs[bs.length - 1].getBoundingClientRect(); return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)] })()')
     if (Array.isArray(cx)) { await click(c, cx[0], cx[1]); await sleep(800) }
-    return { ok: true, dryRun: true, submitted: false, only: onlyInfo, log }
+    return { ok: true, dryRun: true, submitted: false, only: onlyInfo, whitelist: wlInfo, log }
   }
-  const okb = await ev(c, `(()=>{const bs=[...document.querySelectorAll('button')].filter(b=>b.innerText.trim()==='确定'&&b.getBoundingClientRect().width>0);if(!bs.length)return 'NOOK';const r=bs[bs.length-1].getBoundingClientRect();return [Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)]})()`)
+  // 提交前必须切到「有勾选的抖音号」tab：平台只允许在有选中的号下点「确定」，
+  // 否则确定是灰的、点了不生效（2026-12-04 用户要求）
+  const selTabs = log.filter((x) => x && !x.err && ((x.after || 0) > 0 || (x.clicked || 0) > 0)).map((x) => ({ name: x.name, after: x.after || 0 }))
+  selTabs.sort((a, b) => b.after - a.after)
   let submitted = false
-  if (Array.isArray(okb)) { await click(c, okb[0], okb[1]); await sleep(5000); submitted = true }
+  let submitTab = null
+  let submitWhy = selTabs.length ? null : 'no-selection'
+  for (const cand of selTabs) {
+    let r = await ev(c, clickTab(cand.name))
+    for (let i = 0; i < 3 && r !== 'OK'; i++) { await sleep(800); r = await ev(c, clickTab(cand.name)) }
+    if (r !== 'OK') { submitWhy = 'tab-click:' + r; continue }
+    await sleep(800)
+    const cur = await ev(c, getSel)
+    const st = await ev(c, okState)
+    console.log('SUBMIT-TAB ' + JSON.stringify({ tab: cand.name, sel: cur, btn: st && st.enabled ? 'enabled' : (st ? 'disabled' : 'nobtn') }))
+    if (cur > 0 && st && st.enabled) {
+      await click(c, st.x, st.y)
+      let closed = false
+      for (let i = 0; i < 24; i++) {
+        await sleep(600)
+        const open = await ev(c, modalOpenJs)
+        if (!open) { closed = true; break }
+      }
+      if (closed) { submitted = true; submitTab = cand.name; break }
+      submitWhy = 'popup-not-closed'
+    } else if (cur > 0) { submitWhy = 'btn-disabled' }
+  }
+  if (!submitted) console.log('SUBMIT-FAIL ' + JSON.stringify({ why: submitWhy, tabs: selTabs.map((t) => t.name) }))
   const total = await ev(c, `(()=>{const m=document.body.innerText.match(/共\\d+个视频/);return m?m[0]:null})()`)
-  return { ok: true, fix: fixRes, submitted, totalVideos: total, only: onlyInfo, log }
+  return { ok: true, fix: fixRes, submitted, totalVideos: total, only: onlyInfo, whitelist: wlInfo, log, matlib: mlibAwemes.length ? { source: 'plan-copy', awemes: mlibAwemes } : null }
 }
 
+// 白名单模式（2026-12-04 用户定）：只勾「标题命中白名单」或「发布时间在近 N 天内」的卡片。
+// 同名标题（同一条创意多次上传）只勾「创建时间与白名单最接近」的那一张，其余打 SKIP-DUP。
+// 两段式：先只读滚动把当前号的卡片全部读出来，再定 winners，最后交给 selectCards 统一点击
+// （selectCards 自带多轮滚动、已选跳过、绝不二次点击开关式复选框）。
+async function collectCards(c, maxMs) {
+  const seen = new Map()
+  let idle = 0
+  const t0 = Date.now()
+  while (Date.now() - t0 < maxMs && idle < 2) {
+    let arr = []
+    try { arr = JSON.parse(await ev(c, cardMeta)) } catch (e) { arr = [] }
+    let added = 0
+    for (const a of arr) {
+      const id = String(a[0])
+      if (seen.has(id)) continue
+      seen.set(id, { id, title: String(a[1] || ''), ct: Number(a[2] || 0) || 0, uid: String(a[3] || ''), sel: Number(a[4]) === 1 ? 1 : 0 })
+      added++
+    }
+    idle = added ? 0 : idle + 1
+    if (!added && idle >= 2) break
+    const moved = await ev(c, scrollStep)
+    await sleep(400)
+    if (!moved && idle >= 2) break
+  }
+  return [...seen.values()]
+}
+// 白名单里同一标题可能对应多次上传（cts），取距离最近的一次作为参照
+function nearestCt(cardMs, refs) {
+  let best = Infinity
+  for (const w of refs) { const d = Math.abs(cardMs - w); if (d < best) best = d }
+  return best
+}
+async function selectByWhitelist(c, WL, maxMs, DRY) {
+  const WLSET = WL.titles
+  const cutoff = WL.cutoff || 0
+  const CTMAP = WL.ctMap || null
+  const cards = await collectCards(c, maxMs)
+  const winners = []
+  const hitTitles = new Set()
+  const dupSkip = []
+  let recent = 0
+  const groups = new Map()
+  for (const cd of cards) {
+    const t = normTitle(cd.title)
+    const wlHit = !!(t && WLSET.has(t))
+    const recentHit = cutoff > 0 && cd.ct * 1000 >= cutoff
+    if (!wlHit && !recentHit) continue
+    if (wlHit) hitTitles.add(t)
+    if (recentHit && !wlHit) { recent++; winners.push({ ...cd, why: 'recent' }); continue }
+    if (!groups.has(t)) groups.set(t, [])
+    groups.get(t).push(cd)
+  }
+  for (const [t, arr] of groups) {
+    if (arr.length === 1) { winners.push({ ...arr[0], why: 'wl' }); continue }
+    const ref = CTMAP && CTMAP.get ? CTMAP.get(t) : null
+    let best = null, bestD = Infinity
+    for (const cd of arr) {
+      const d = ref && ref.length ? nearestCt(cd.ct * 1000, ref) : -cd.ct * 1000
+      const idn = Number(cd.id) || 0
+      if (!best || d < bestD || (d === bestD && idn > (Number(best.id) || 0))) { best = cd; bestD = d }
+    }
+    winners.push({ ...best, why: 'wl' })
+    for (const s of arr) if (s !== best) dupSkip.push({ id: s.id, ct: s.ct, title: t.slice(0, 40) })
+  }
+  if (dupSkip.length) console.log('SKIP-DUP ' + dupSkip.length + ' ' + JSON.stringify(dupSkip.slice(0, 8)))
+  const picked = winners.map((x) => x.id)
+  let clicked = 0, already = 0, unknown = 0
+  if (DRY) clicked = picked.length
+  else if (picked.length) {
+    await ev(c, resetScroll)
+    await sleep(300)
+    const r = await selectCards(c, picked)
+    clicked = r.clicked; already = r.already; unknown = r.unknown.length
+  }
+  const pickedSet = new Set(picked.map(String))
+  const cardsOut = cards.map((cd) => ({ id: String(cd.id), uid: String(cd.uid || ''), title: String(cd.title || ''), ct: Number(cd.ct) || 0, sel: (pickedSet.has(String(cd.id)) || cd.sel === 1) ? 1 : 0 }))
+  return {
+    clicked, already, unknown, cardsSeen: cards.length, recent, hitTitles: [...hitTitles], picked, cards: cardsOut,
+    dupSkip: dupSkip.length,
+    detail: winners.map((x) => ({ id: String(x.id), title: String(x.title || ''), ct: Number(x.ct) || 0, why: x.why || 'wl' })),
+    dupDetail: dupSkip.slice(0, 50),
+  }
+}
 function titleOf(id) {
   return '(() => { const ws = [...document.querySelectorAll("' + CARD + '")].map((x) => x.querySelector("[itemid]")).filter((x) => x && x.getAttribute("itemid") === ' + JSON.stringify(String(id)) + '); if (!ws.length) return ""; return String(ws[0].getAttribute("title") || "").replace(/[\s\u00a0]+/g, "") })()'
 }

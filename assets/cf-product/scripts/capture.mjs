@@ -181,14 +181,21 @@ for (let attempt = 1; attempt <= 2 && !prep; attempt++) {
 const row = prep.row;
 const aw = JSON.parse(await run(awemesFn, planId, 120000));
 mark('awemes', 'count=' + aw.count + ' pages=' + JSON.stringify(aw.pages) + ' products=' + JSON.stringify(aw.products).slice(0, 120));
-const mat = JSON.parse(await run(matFn, 0, 60000));
-mark('mat', JSON.stringify(mat));
+// 2026-12-04 用户要求：素材默认全选时不必进详情统计素材（还会超时），只有 only 模式才读清单
+const wantMatList = process.argv.includes('--only') || process.env.QC_MAT_LIST === '1';
+let mat = { mat: null };
 let matList = { pages: [], count: 0, list: [] };
-try {
-  matList = JSON.parse(await run(matListFn, 0, 120000));
-  mark('matlist', 'count=' + matList.count + ' pages=' + JSON.stringify(matList.pages));
-} catch (e) {
-  mark('matlist-err', String(e.message).slice(0, 90));
+if (wantMatList) {
+  mat = JSON.parse(await run(matFn, 0, 60000));
+  mark('mat', JSON.stringify(mat));
+  try {
+    matList = JSON.parse(await run(matListFn, 0, 120000));
+    mark('matlist', 'count=' + matList.count + ' pages=' + JSON.stringify(matList.pages));
+  } catch (e) {
+    mark('matlist-err', String(e.message).slice(0, 90));
+  }
+} else {
+  mark('mat', 'skip(全选模式不统计素材清单)');
 }
 
 const nums = (row.match(/综合营销ROI目标\s*([0-9.]+)/) || [])[1] || '';

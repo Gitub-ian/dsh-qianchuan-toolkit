@@ -20,6 +20,8 @@ const FORCE = argv.includes('--force')
 const W = process.env.QC_WORKDIR || process.cwd()
 const OUT = path.join(W, 'newmat')
 fs.mkdirSync(OUT, { recursive: true })
+// 素材库表单（在投素材库）：每次补素材顺手全量重刷该计划的真实素材集合
+const MATLIB = path.join(W, 'align', 'matlib')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const T0 = Date.now()
 const LOGF = path.join(OUT, 'run-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.log')
@@ -187,7 +189,7 @@ async function openDrawer(planId) {
 const TABS_JS = "(() => { const out = []; for (const l of document.querySelectorAll('" + NAV + "')) { for (const c of l.children) { const t = (c.innerText||'').trim(); if (t) out.push(t) } } return JSON.stringify([...new Set(out)]) })()"
 async function accountTabs() { const t = JSON.parse(await page.eval(TABS_JS)); return t.filter((x) => ['我的视频', '上传视频', '其他视频'].indexOf(x) < 0) }
 const CARDS_SIG = "(() => { const CARD = '" + CARD + "'; const ids = []; for (const c of document.querySelectorAll(CARD)) { const w = c.querySelector('[itemid]') || c; ids.push(w.getAttribute('itemid') || '') } return ids.slice(0, 8).join(',') })()"
-const CARDS_JS = "(() => { const CARD = '" + CARD + "'; const out = []; const seen = new Set(); for (const c of document.querySelectorAll(CARD)) { const w = c.querySelector('[itemid]') || c; const id = w.getAttribute('itemid'); if (!id || seen.has(id)) continue; const r = c.getBoundingClientRect(); if (r.width < 10 || r.height < 10) continue; seen.add(id); const cb = c.querySelector('input[type=checkbox]'); const cls = /selected|checked/i.test(String(c.className || '')) ? 1 : 0; out.push({ id, ct: Number(w.getAttribute('createtime') || 0), title: String(w.getAttribute('title') || ''), sel: cb ? (cb.checked ? 1 : 0) : cls }) } return JSON.stringify(out) })()"
+const CARDS_JS = "(() => { const CARD = '" + CARD + "'; const out = []; const seen = new Set(); for (const c of document.querySelectorAll(CARD)) { const w = c.querySelector('[itemid]') || c; const id = w.getAttribute('itemid'); if (!id || seen.has(id)) continue; const r = c.getBoundingClientRect(); if (r.width < 10 || r.height < 10) continue; seen.add(id); const cb = c.querySelector('input[type=checkbox]'); const cls = /selected|checked/i.test(String(c.className || '')) ? 1 : 0; out.push({ id, ct: Number(w.getAttribute('createtime') || 0), title: String(w.getAttribute('title') || ''), uid: String(w.getAttribute('authoruid') || ''), sel: cb ? (cb.checked ? 1 : 0) : cls }) } return JSON.stringify(out) })()"
 async function readCards() { try { return JSON.parse(await page.eval(CARDS_JS, 25000)) } catch (e) { return [] } }
 const sigOf = (arr) => arr.slice(0, 6).map((c) => c.id).join(',') + '|' + arr.length
 async function readCardsStable(prev) { let sig = '', same = 0, last = []; for (let i = 0; i < 40; i++) { const c = await readCards(); const s = sigOf(c); if (c.length > 0) { if (s === sig) same++; else { same = 0; sig = s } last = c; if (same >= 1 && (s !== prev || i >= 10)) return last } await sleep(180) } for (let i = 0; i < 3; i++) { await sleep(600); const c = await readCards(); if (c.length) return c } return last }
@@ -285,15 +287,45 @@ const SUBMIT_STATE = "(() => { const ls = [...document.querySelectorAll('button,
 async function tabClick(n) {
   return await page.eval("(() => { for (const l of document.querySelectorAll('" + NAV + "')) { for (const c of l.children) { if ((c.innerText||'').replace(/\\s+/g,' ').trim().includes(" + JSON.stringify(n) + ")) { c.click(); return 'ok' } } } return 'NOTAB' })()")
 }
+// 把某条计划的「全部卡片」（不只是本次要补的候选）覆盖写到 align/matlib/plan-<id>.json。
+// 素材库表单由此生成：用户手工往计划里加/删的素材也会在这一步被发现（自动 prune）。
+async function saveMatlib(lib) {
+  try {
+    fs.mkdirSync(MATLIB, { recursive: true })
+    const f = path.join(MATLIB, 'plan-' + lib.planId + '.json')
+    let prev = null
+    try { prev = JSON.parse(fs.readFileSync(f, 'utf8')) } catch (e) { prev = null }
+    const prevSet = new Set()
+    if (prev && Array.isArray(prev.awemes)) for (const a of prev.awemes) for (const c of (a.cards || [])) prevSet.add(String(c.vid))
+    const nowSet = new Set()
+    let cards = 0, sel = 0
+    for (const a of lib.awemes) for (const c of a.cards) { nowSet.add(String(c.vid)); cards++; if (c.sel) sel++ }
+    let added = 0, removed = 0
+    for (const v of nowSet) if (!prevSet.has(v)) added++
+    for (const v of prevSet) if (!nowSet.has(v)) removed++
+    lib.diff = { prev: prevSet.size, added: added, removed: removed, cards: cards, sel: sel }
+    const tmp = f + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify(lib, null, 1))
+    fs.renameSync(tmp, f)
+    logLine('LIB-SYNC plan=' + lib.planId + ' awemes=' + lib.awemes.length + ' cards=' + cards + ' sel=' + sel + ' prev=' + prevSet.size + ' added=' + added + ' removed=' + removed)
+  } catch (e) { logLine('LIB-ERR ' + lib.planId + ' ' + String(e.message).slice(0, 120)) }
+}
+
 const PLAN_MS = Number(process.env.QC_PLAN_MS || 180000)
 async function scanPlan(plan) {
   const t0 = Date.now()
   const nowS = nowSecF()
   const over = (where) => { if (Date.now() - t0 > PLAN_MS) throw new Error('单条计划超时 ' + Math.round((Date.now() - t0) / 1000) + 's @' + where) }
   await searchPlanId(plan.id)
+  let pname = plan.name
+  try {
+    const nm0 = await page.eval("(() => { const P = " + JSON.stringify(plan.id) + "; const tr = [...document.querySelectorAll('tbody tr')].find(r => (r.innerText||'').indexOf(P) >= 0); if (!tr) return ''; return ((tr.innerText||'').split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean)[0] || '') })()", 15000)
+    if (nm0 && nm0.length > 1 && nm0.indexOf(plan.id) < 0) pname = nm0
+  } catch (e) {}
   await openDrawer(plan.id)
   const names = await accountTabs()
-  const rec = { planId: plan.id, planName: plan.name, accounts: [], cand: [], stale: 0, clicked: 0, failed: 0 }
+  const rec = { planId: plan.id, planName: pname, accounts: [], cand: [], stale: 0, clicked: 0, failed: 0 }
+  const lib = { planId: plan.id, planName: pname, aavid: aavid, syncedAt: new Date().toISOString(), source: 'material-popup', awemes: [] }
   let selTab = null
   let prevSig = ''
   for (const n of names) {
@@ -306,6 +338,7 @@ async function scanPlan(plan) {
     const cand = cards.filter((c) => c.ct > 0 && nowS - c.ct <= WIN && c.sel !== 1)
     const stale = cards.filter((c) => c.ct > 0 && nowS - c.ct > WIN && c.sel !== 1).length
     rec.accounts.push({ name: n, cards: cards.length, sel: cards.filter((c) => c.sel === 1).length, cand: cand.length })
+    lib.awemes.push({ name: n, cards: cards.map((c) => ({ vid: String(c.id), uid: String(c.uid || ''), title: String(c.title || ''), ct: Number(c.ct) || 0, sel: c.sel === 1 ? 1 : 0 })) })
     rec.stale += stale
     if (cand.length) {
       for (const c of cand) rec.cand.push({ aweme: n, id: c.id, title: c.title, ct: c.ct })
@@ -314,12 +347,13 @@ async function scanPlan(plan) {
         rec.clicked += r.clicked
         rec.failed += r.failed.length
         rec.selAfter = r.counter
-        for (const c of cand) if (r.failed.indexOf(c.id) < 0) csv({ planId: plan.id, planName: plan.name, aweme: n, title: c.title, publishTime: fmt(c.ct) })
+        for (const c of cand) if (r.failed.indexOf(c.id) < 0) csv({ planId: plan.id, planName: pname, aweme: n, title: c.title, publishTime: fmt(c.ct) })
         logLine('ACCT-SEL ' + n + ' clicked=' + r.clicked + ' counter=' + r.counter + ' failed=' + r.failed.length)
         if (r.counter > 0 && !selTab) selTab = n
       }
     }
   }
+  saveMatlib(lib)
   if (mode === 'apply' && rec.cand.length && !(rec.selAfter > 0)) {
     logLine('NO-PENDING-SELECTION counter=0 skip submit')
     await clickExact('取消'); await sleep(1200); await closeDrawer()
