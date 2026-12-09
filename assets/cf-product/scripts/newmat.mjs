@@ -1,7 +1,8 @@
 // newmat.mjs —— 达人新发布素材补投
 // 用法:
-//   node newmat.mjs scan  <aavid> [--days=5] [--max=999] [--plan=<计划ID>]
-//   node newmat.mjs apply <aavid> [--days=5] [--max=999] [--plan=<计划ID>] [--force]
+//   node newmat.mjs scan  <aavid> [--days=7] [--max=999] [--plan=<计划ID>] [--skip-file=<清单>]
+//   node newmat.mjs apply <aavid> [--days=7] [--max=999] [--plan=<计划ID>] [--force] [--skip-file=<清单>]
+//   --skip-file：每行一个计划 ID，扫到就整条跳过（刚复制的计划不必读）
 // 只勾「未勾选 且 发布时间在近 N 天」，超期未勾选不补（用户 2026-11-30 定）。
 // 记录: QC_WORKDIR/newmat/records-<aavid>.csv 与 run-*.log
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223'
@@ -13,10 +14,13 @@ const argv = process.argv.slice(2)
 const mode = argv[0]
 const aavid = argv[1]
 const argOf = (k, d) => { const x = argv.find((a) => a.startsWith('--' + k + '=')); return x ? x.split('=')[1] : d }
-const DAYS = Number(argOf('days', '5'))
+const DAYS = Number(argOf('days', '7'))
 const MAX = Number(argOf('max', '999'))
 const ONE = argOf('plan', '')
 const FORCE = argv.includes('--force')
+// 排除清单（2026-12-09 用户定）：刚复制、刚勾过素材的计划不必再读，整条跳过
+const SKIP_FILE = argOf('skip-file', '')
+const SKIP = new Set(SKIP_FILE && fs.existsSync(SKIP_FILE) ? fs.readFileSync(SKIP_FILE, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter((s) => /^\d{6,}$/.test(s)) : [])
 const W = process.env.QC_WORKDIR || process.cwd()
 const OUT = path.join(W, 'newmat')
 fs.mkdirSync(OUT, { recursive: true })
@@ -389,7 +393,7 @@ async function scanPlan(plan) {
 }
 
 async function main() {
-  if (mode !== 'scan' && mode !== 'apply') { logLine('用法: node newmat.mjs scan|apply <aavid> [--days=5] [--max=N] [--plan=ID]'); process.exit(2) }
+  if (mode !== 'scan' && mode !== 'apply') { logLine('用法: node newmat.mjs scan|apply <aavid> [--days=7] [--max=N] [--plan=ID]'); process.exit(2) }
   if (!aavid) { logLine('缺 aavid'); process.exit(2) }
   logLine('START mode=' + mode + ' aavid=' + aavid + ' days=' + DAYS + ' max=' + MAX + (ONE ? ' plan=' + ONE : ''))
   const stateF = path.join(OUT, 'state-' + aavid + '.json')
@@ -414,6 +418,7 @@ async function main() {
   let ok = 0; const errs = []
   for (const p of plans) {
     if (done.done.indexOf(p.id) >= 0) { logLine('SKIP ' + p.id); continue }
+    if (SKIP.has(String(p.id))) { logLine('SKIP-FILE ' + p.id); continue }
     try {
       const r = await scanPlan(p)
       ok++

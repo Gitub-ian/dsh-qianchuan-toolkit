@@ -66,6 +66,11 @@ const chainInfo = (id) => `(()=>{const c=[...document.querySelectorAll('${CARD}'
 // 面板被渲染到视口右侧外（左边界≥innerWidth）时，强制 fixed 定位到屏幕内，避免点不到卡片
 const fixOffscreen = `(()=>{const el=document.querySelector('.main-vmok-plugin-create-material-list');if(!el)return 'nolist';let a=el.offsetParent,tf=null;while(a&&a!==document.documentElement){const s=getComputedStyle(a);if(s.transform&&s.transform!=='none'){tf=a;break}a=a.offsetParent}if(!tf){let p=el.parentElement;while(p&&p!==document.documentElement){const s=getComputedStyle(p);if(s.transform&&s.transform!=='none'){tf=p;break}p=p.parentElement}}if(tf){tf.style.transform='none'}let r=el.getBoundingClientRect();if(!(r.x>=0&&r.x+40<innerWidth)){el.style.position='fixed';el.style.left='320px';el.style.top='60px';el.style.zIndex='99999';el.style.background='#fff';el.style.maxHeight=(innerHeight-90)+'px';el.style.overflow='auto'}const r2=el.getBoundingClientRect();return 'tf='+(tf?String(tf.className).slice(0,42):'none')+' x='+Math.round(r.x)+' -> '+Math.round(r2.x)})()`
 const cardPos = (id) => `(()=>{const cands=[...document.querySelectorAll('${CARD}')].filter(x=>(x.querySelector('[itemid]')||x).getAttribute('itemid')===${JSON.stringify(id)});if(!cands.length)return {err:'nocard'};const seen=[];for(const c of cands){const r=c.getBoundingClientRect();if(r.width<10||r.height<10){seen.push(['tiny',Math.round(r.x)]);continue}const cx=Math.round(r.x+r.width/2),cy=Math.round(r.y+r.height/2);if(cx<0||cy<0||cx>innerWidth||cy>innerHeight){seen.push(['off',Math.round(r.x),Math.round(r.y)]);continue}const e=document.elementFromPoint(cx,cy);if(!e||!c.contains(e)){seen.push(['hid',Math.round(r.x),Math.round(r.y)]);continue}return {x:cx,y:cy}}return {err:'noclick',n:cands.length,seen}})()`
+// 卡片不在视口内（素材弹窗上方/下方）时先滚动到可见区再取坐标，否则点击落空、勾选静默丢失（2026-12-09 修）
+const scrollCardIntoView = (id) => `(()=>{const cands=[...document.querySelectorAll('${CARD}')].filter(x=>(x.querySelector('[itemid]')||x).getAttribute('itemid')===${JSON.stringify(id)});if(!cands.length)return 'nocard';const v=cands.filter(x=>{const r=x.getBoundingClientRect();return r.width>=10&&r.height>=10});if(!v.length)return 'tiny';for(const c of v){const r=c.getBoundingClientRect();if(r.top>=0&&r.bottom<=innerHeight&&r.left>=0&&r.right<=innerWidth)return 'inview';try{c.scrollIntoView({block:'center',inline:'center'})}catch(e){c.scrollIntoView()}}return 'scrolled'})()`
+// 批量读每张卡的选中态（id → 1/0/-1）：勾选后按真实状态记账，不再把「打算勾」当「已勾」
+const selMapJs = '(()=>{const SEL=/selected|checked/i,UN=/(un|dis)selected|unchecked|not-selected/i;const k=(e)=>String(e.className||"");const f=(c)=>{if(SEL.test(k(c))&&!UN.test(k(c)))return 1;const cb=c.querySelector("input[type=checkbox],input[type=radio]");if(cb)return cb.checked?1:0;const ac=c.getAttribute("aria-checked");if(ac==="true")return 1;if(ac==="false")return 0;for(const d of c.querySelectorAll("*")){const kk=k(d);if(SEL.test(kk)&&!UN.test(kk))return 1}return -1};const out={};for(const c of document.querySelectorAll("' + CARD + '")){const w=c.querySelector("[itemid]")||c;const id=w.getAttribute("itemid");if(!id)continue;const r=c.getBoundingClientRect();if(r.width<10||r.height<10)continue;const s=f(c);if(out[id]===undefined||(s===1&&out[id]!==1))out[id]=s}return JSON.stringify(out)})()'
+async function readSelMap(c) { try { return JSON.parse(await ev(c, selMapJs)) } catch (e) { return {} } }
 const listPos = `(()=>[...document.querySelectorAll('${CARD}')].slice(0,6).map(c=>{const r=c.getBoundingClientRect();return [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)]}))()`
 const resetScroll = `(()=>{let n=0;for(const el of document.querySelectorAll('*')){const s=getComputedStyle(el);if((s.overflowX==='auto'||s.overflowX==='scroll')&&el.scrollWidth>el.clientWidth+4){if(el.scrollLeft!==0){el.scrollLeft=0;n++}}}return n})()`
 const filterFind = `(()=>{const ins=[...document.querySelectorAll('input[type=checkbox]')];for(const i of ins){const lab=((i.closest('label')||i.parentElement||{}).innerText||'');if(lab.includes('过滤不良素材'))return i}return null})()`
@@ -89,6 +94,8 @@ async function selectCards(c, ids) {
   for (let pass = 0; pass < 10 && pending.length; pass++) {
     const next = []
     for (const id of pending) {
+      await ev(c, scrollCardIntoView(id))
+      await sleep(160)
       const p = await ev(c, cardPos(id))
       if (!p || p.err || typeof p.x !== 'number') { next.push(id); continue }
       await sleep(120)
@@ -112,7 +119,11 @@ async function selectCards(c, ids) {
   let why = null
   const skipped = pending.length
   if (skipped) { try { why = JSON.stringify(await ev(c, chainInfo(pending[0]))) } catch (e) { why = 'chainInfo-fail' } }
-  return { clicked, retried, skipped, already, unknown, why }
+  // 勾选后按真实状态核对：没点上的卡必须暴露出来，不能静默跳过（2026-12-09 修）
+  const actual = await readSelMap(c)
+  const verified = ids.filter((id) => actual[String(id)] === 1).length
+  const failed = ids.filter((id) => actual[String(id)] === 0).map(String)
+  return { clicked, retried, skipped, already, unknown, why, verified, failed }
 }
 
 // 让素材弹窗里的滚动容器往前走一屏（横向那一排卡在第 2 屏，只点视口内的卡必然漏）
@@ -125,6 +136,7 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows, wlOpt) {
   const WL_DRY = !!(WL && WL.dry)
   let wlClicked = 0
   let wlDup = 0
+  const wlVerify = { picked: 0, selected: 0, failed: [] }
   const wlDetail = []
   const mlibAwemes = []
   const c = await connect(target)
@@ -171,6 +183,12 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows, wlOpt) {
       for (const id of wr.picked) matchedIds.add(String(id))
       for (const t of wr.hitTitles) matchedTitles.push(t)
       wlClicked += wr.clicked
+      if (wr.verify) {
+        wlVerify.picked += wr.verify.picked
+        wlVerify.selected += wr.verify.verified
+        for (const id of (wr.verify.failed || [])) wlVerify.failed.push(String(id))
+        if (wr.verify.picked !== wr.verify.verified) console.log('WL-VERIFY ' + JSON.stringify({ aweme: name, picked: wr.verify.picked, verified: wr.verify.verified, failed: (wr.verify.failed || []).length }))
+      }
       if (Array.isArray(wr.cards) && wr.cards.length) {
         mlibAwemes.push({ name: name, cards: wr.cards.map((cd) => ({ vid: String(cd.id), uid: String(cd.uid || ''), title: String(cd.title || ''), ct: Number(cd.ct) || 0, sel: cd.sel ? 1 : 0 })) })
       }
@@ -211,7 +229,7 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows, wlOpt) {
     const hitSet = new Set(matchedTitles)
     const miss = [...WL.titles].filter((t) => !hitSet.has(t))
     for (const d of wlDetail) console.log('WL-DETAIL ' + JSON.stringify({ aweme: d.aweme, vid: d.id, publish: fmtCt(d.ct), why: d.why, title: d.title.slice(0, 60) }))
-    wlInfo = { titles: WL.titles.size, hit: hitSet.size, miss: miss.length, missSample: miss.slice(0, 8).map((t) => t.slice(0, 50)), dry: WL_DRY, clicked: wlClicked, dupSkipped: wlDup, detail: wlDetail }
+    wlInfo = { titles: WL.titles.size, hit: hitSet.size, miss: miss.length, missSample: miss.slice(0, 8).map((t) => t.slice(0, 50)), dry: WL_DRY, clicked: wlClicked, dupSkipped: wlDup, detail: wlDetail, verify: { picked: wlVerify.picked, selected: wlVerify.selected, failed: wlVerify.failed.length } }
     console.log('WHITELIST ' + JSON.stringify({ titles: WL.titles.size, hit: hitSet.size, miss: miss.length, clicked: wlClicked, dupSkipped: wlDup, dry: WL_DRY }))
   }
   if (DRY) {
@@ -221,6 +239,12 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows, wlOpt) {
   }
   // 提交前必须切到「有勾选的抖音号」tab：平台只允许在有选中的号下点「确定」，
   // 否则确定是灰的、点了不生效（2026-12-04 用户要求）
+  // 勾选没落地就绝不提交：以前这里照样点「确定」，计划只落进少数素材（2026-12-09 修）
+  if (WL && !WL_DRY && wlVerify.picked > wlVerify.selected) {
+    const n = wlVerify.picked - wlVerify.selected
+    console.log('PICK-VERIFY-FAIL ' + JSON.stringify({ picked: wlVerify.picked, selected: wlVerify.selected, missed: n, failed: wlVerify.failed.length, sample: wlVerify.failed.slice(0, 8) }))
+    return { ok: false, fix: fixRes, submitted: false, verifyFail: true, verify: { picked: wlVerify.picked, selected: wlVerify.selected, failed: wlVerify.failed }, totalVideos: null, only: onlyInfo, whitelist: wlInfo, log, matlib: mlibAwemes.length ? { source: 'plan-copy', awemes: mlibAwemes } : null }
+  }
   const selTabs = log.filter((x) => x && !x.err && ((x.after || 0) > 0 || (x.clicked || 0) > 0)).map((x) => ({ name: x.name, after: x.after || 0 }))
   selTabs.sort((a, b) => b.after - a.after)
   let submitted = false
@@ -318,17 +342,25 @@ async function selectByWhitelist(c, WL, maxMs, DRY) {
   if (dupSkip.length) console.log('SKIP-DUP ' + dupSkip.length + ' ' + JSON.stringify(dupSkip.slice(0, 8)))
   const picked = winners.map((x) => x.id)
   let clicked = 0, already = 0, unknown = 0
-  if (DRY) clicked = picked.length
+  let verify = { picked: picked.length, verified: 0, failed: [] }
+  if (DRY) { clicked = picked.length; verify.verified = picked.length }
   else if (picked.length) {
     await ev(c, resetScroll)
     await sleep(300)
     const r = await selectCards(c, picked)
     clicked = r.clicked; already = r.already; unknown = r.unknown.length
+    verify = { picked: picked.length, verified: r.verified, failed: r.failed || [] }
   }
   const pickedSet = new Set(picked.map(String))
-  const cardsOut = cards.map((cd) => ({ id: String(cd.id), uid: String(cd.uid || ''), title: String(cd.title || ''), ct: Number(cd.ct) || 0, sel: (pickedSet.has(String(cd.id)) || cd.sel === 1) ? 1 : 0 }))
+  // 素材库按真实勾选态写（勾选失败的卡记 0），避免下游把「打算勾」当「已勾」
+  const actualMap = DRY ? null : await readSelMap(c)
+  const cardsOut = cards.map((cd) => {
+    const v = actualMap ? actualMap[String(cd.id)] : undefined
+    const on = actualMap && Object.keys(actualMap).length ? (v === 1 ? 1 : 0) : ((pickedSet.has(String(cd.id)) || cd.sel === 1) ? 1 : 0)
+    return { id: String(cd.id), uid: String(cd.uid || ''), title: String(cd.title || ''), ct: Number(cd.ct) || 0, sel: on }
+  })
   return {
-    clicked, already, unknown, cardsSeen: cards.length, recent, hitTitles: [...hitTitles], picked, cards: cardsOut,
+    clicked, already, unknown, cardsSeen: cards.length, recent, hitTitles: [...hitTitles], picked, cards: cardsOut, verify,
     dupSkip: dupSkip.length,
     detail: winners.map((x) => ({ id: String(x.id), title: String(x.title || ''), ct: Number(x.ct) || 0, why: x.why || 'wl' })),
     dupDetail: dupSkip.slice(0, 50),
