@@ -207,10 +207,14 @@ const metric = metricM ? (metricM[1] === '1小时' ? '1h' : '24h') : '';
 const chip = (row.match(/(\d+)\s*抖音号/) || [])[1] || '';
 const planName = prep.name || '';
 let newName = planName;
-if (/--\d{4}$/.test(planName)) newName = planName.replace(/--\d{4}$/, '--' + suffix);
-else if (/--\d{4}/.test(planName)) newName = planName.replace(/--\d{4}(?!.*--\d{4})/, '--' + suffix);
-else if (/-\d{4}$/.test(planName)) newName = planName.replace(/-\d{4}$/, '--' + suffix);
-else newName = planName + '--' + suffix;
+// 1.1.14：先把末尾 bmd 剥掉再匹配，避免 …--1208bmd 变成 …1208bmd--1209bmd（最后由 wlPlanName 统一补一个 bmd）
+const nameBase = /bmd$/i.test(planName) ? planName.replace(/bmd$/i, '') : planName;
+if (/--\d{4}$/.test(nameBase)) newName = nameBase.replace(/--\d{4}$/, '--' + suffix);
+else if (/--\d{4}/.test(nameBase)) newName = nameBase.replace(/--\d{4}(?!.*--\d{4})/, '--' + suffix);
+else if (/-\d{4}$/.test(nameBase)) newName = nameBase.replace(/-\d{4}$/, '--' + suffix);
+// 1.1.14：末尾 4 位形如日期（月01-12 日01-31）且前面不是字母数字时，原地替换日期（如 …（伍））1204 → …（伍））1209）
+else if (/(?:^|[^0-9A-Za-z])(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.test(nameBase)) newName = nameBase.replace(/\d{4}$/, suffix);
+else newName = nameBase + '--' + suffix;
 
 const awemeNames = {};
 const awemeIds = [];

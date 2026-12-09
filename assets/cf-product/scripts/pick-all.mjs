@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url'
 //   4) 某号 0 卡片 → 直接按空号跳过，继续下一个号（2026-12-03 用户要求：不再点「过滤不良素材」刷新）
 //   5) 全部号点完，一次性点「确定」提交；不再二次进弹窗、不再翻抽屉核对
 import fs from 'node:fs'
+import { classify } from './selrule.mjs'
 
 // 复制技能固定连 9223 的独立浏览器实例（与 9222 的巡航实例物理隔离，互不抢标签）。
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223'
@@ -309,6 +310,7 @@ function nearestCt(cardMs, refs) {
 }
 async function selectByWhitelist(c, WL, maxMs, DRY) {
   const WLSET = WL.titles
+  const RULE = WL.rule || null
   const cutoff = WL.cutoff || 0
   const CTMAP = WL.ctMap || null
   const cards = await collectCards(c, maxMs)
@@ -316,19 +318,29 @@ async function selectByWhitelist(c, WL, maxMs, DRY) {
   const hitTitles = new Set()
   const dupSkip = []
   let recent = 0
+  let blk = 0
+  let fallback = 0
+  // 1.1.16 判据：黑名单（消耗高 + ROI 低）一票否决；白名单按「标题 + 发布时间消歧」判定
+  const clsOf = (cd) => {
+    if (RULE) return classify(RULE, cd.title, cd.ct).cls
+    const t = normTitle(cd.title)
+    return (t && WLSET.has(t)) ? "wl" : "mid"
+  }
   const groups = new Map()
   for (const cd of cards) {
     const t = normTitle(cd.title)
-    const wlHit = !!(t && WLSET.has(t))
+    const k = clsOf(cd)
+    if (k === "blk") { blk++; continue }
+    const wlHit = k === "wl"
     const recentHit = cutoff > 0 && cd.ct * 1000 >= cutoff
     if (!wlHit && !recentHit) continue
     if (wlHit) hitTitles.add(t)
-    if (recentHit && !wlHit) { recent++; winners.push({ ...cd, why: 'recent' }); continue }
+    if (recentHit && !wlHit) { recent++; winners.push({ ...cd, why: "recent" }); continue }
     if (!groups.has(t)) groups.set(t, [])
     groups.get(t).push(cd)
   }
   for (const [t, arr] of groups) {
-    if (arr.length === 1) { winners.push({ ...arr[0], why: 'wl' }); continue }
+    if (arr.length === 1) { winners.push({ ...arr[0], why: "wl" }); continue }
     const ref = CTMAP && CTMAP.get ? CTMAP.get(t) : null
     let best = null, bestD = Infinity
     for (const cd of arr) {
@@ -336,9 +348,18 @@ async function selectByWhitelist(c, WL, maxMs, DRY) {
       const idn = Number(cd.id) || 0
       if (!best || d < bestD || (d === bestD && idn > (Number(best.id) || 0))) { best = cd; bestD = d }
     }
-    winners.push({ ...best, why: 'wl' })
+    winners.push({ ...best, why: "wl" })
     for (const s of arr) if (s !== best) dupSkip.push({ id: s.id, ct: s.ct, title: t.slice(0, 40) })
   }
+  // 兜底（2026-12-09 用户定，默认开）：该号跑完白名单/近 7 天后一张都没勾、且原本也没勾选 → 取最近发布 3 条（排除黑名单）
+  if (!winners.length && !cards.some((cd) => cd.sel === 1)) {
+    const ok = cards.filter((cd) => clsOf(cd) !== "blk")
+    ok.sort((a, b) => (Number(b.ct) || 0) - (Number(a.ct) || 0))
+    for (const cd of ok.slice(0, 3)) winners.push({ ...cd, why: "fallback" })
+    fallback = winners.length
+    if (fallback) console.log("FALLBACK picked=" + fallback)
+  }
+  if (blk || fallback) console.log("SELRULE " + JSON.stringify({ black: blk, fallback, wl: hitTitles.size, recent }))
   if (dupSkip.length) console.log('SKIP-DUP ' + dupSkip.length + ' ' + JSON.stringify(dupSkip.slice(0, 8)))
   const picked = winners.map((x) => x.id)
   let clicked = 0, already = 0, unknown = 0
@@ -360,7 +381,7 @@ async function selectByWhitelist(c, WL, maxMs, DRY) {
     return { id: String(cd.id), uid: String(cd.uid || ''), title: String(cd.title || ''), ct: Number(cd.ct) || 0, sel: on }
   })
   return {
-    clicked, already, unknown, cardsSeen: cards.length, recent, hitTitles: [...hitTitles], picked, cards: cardsOut, verify,
+    clicked, already, unknown, cardsSeen: cards.length, recent, blk, fallback, hitTitles: [...hitTitles], picked, cards: cardsOut, verify,
     dupSkip: dupSkip.length,
     detail: winners.map((x) => ({ id: String(x.id), title: String(x.title || ''), ct: Number(x.ct) || 0, why: x.why || 'wl' })),
     dupDetail: dupSkip.slice(0, 50),

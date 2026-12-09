@@ -2,13 +2,15 @@
 // 用法:
 //   node newmat.mjs scan  <aavid> [--days=7] [--max=999] [--plan=<计划ID>] [--skip-file=<清单>]
 //   node newmat.mjs apply <aavid> [--days=7] [--max=999] [--plan=<计划ID>] [--force] [--skip-file=<清单>]
+//   --acct=<抖音号名>：定点补，可多次或逗号分隔，只读勾这些号（2026-12-09 用户定）
 //   --skip-file：每行一个计划 ID，扫到就整条跳过（刚复制的计划不必读）
-// 只勾「未勾选 且 发布时间在近 N 天」，超期未勾选不补（用户 2026-11-30 定）。
+// 勾选范围（用户 2026-12-09 调整）：未勾选 且（发布时间在近 N 天 ∪ 标题命中白名单），用来兜住复制计划时漏勾的素材。
 // 记录: QC_WORKDIR/newmat/records-<aavid>.csv 与 run-*.log
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223'
 import fs from 'node:fs'
 import path from 'node:path'
 import { connect, listPages } from '../../live-control/scripts/cdp-lib.mjs'
+import { classify, loadRule } from './selrule.mjs'
 
 const argv = process.argv.slice(2)
 const mode = argv[0]
@@ -21,6 +23,8 @@ const FORCE = argv.includes('--force')
 // 排除清单（2026-12-09 用户定）：刚复制、刚勾过素材的计划不必再读，整条跳过
 const SKIP_FILE = argOf('skip-file', '')
 const SKIP = new Set(SKIP_FILE && fs.existsSync(SKIP_FILE) ? fs.readFileSync(SKIP_FILE, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter((s) => /^\d{6,}$/.test(s)) : [])
+// 定点补（2026-12-09 用户定）：--acct=抖音号名，可多次或逗号分隔；只读勾这些号，其余 tab 不读不勾
+const ACCT = new Set(argv.filter((a) => a.startsWith("--acct=")).flatMap((a) => a.slice(7).split(",")).map((s) => s.trim()).filter(Boolean))
 const W = process.env.QC_WORKDIR || process.cwd()
 const OUT = path.join(W, 'newmat')
 fs.mkdirSync(OUT, { recursive: true })
@@ -188,10 +192,44 @@ async function openDrawer(planId) {
   const b = await clickExact('添加视频')
   if (b !== 'ok') throw new Error('点不到「添加视频」')
   if (!(await waitJs('/已选择\\s*\\d+\\/200/.test(document.body.innerText)', 20000))) throw new Error('「添加视频」弹窗未打开')
+  // 1.1.9：文字「已选择 N/200」在抽屉滑入时就有，不能当就绪信号——等素材网格停稳再读卡
+  await drawerSettled(12000)
+  await resetScroll()
   for (let i = 0; i < 25; i++) { const ts = await accountTabs(); if (ts.length) break; await sleep(200) }
 }
 const TABS_JS = "(() => { const out = []; for (const l of document.querySelectorAll('" + NAV + "')) { for (const c of l.children) { const t = (c.innerText||'').trim(); if (t) out.push(t) } } return JSON.stringify([...new Set(out)]) })()"
 async function accountTabs() { const t = JSON.parse(await page.eval(TABS_JS)); return t.filter((x) => ['我的视频', '上传视频', '其他视频'].indexOf(x) < 0) }
+// 1.1.9（2026-12-09）：与复制链路 pick-all.mjs 对齐。弹窗刚打开时还在从右侧滑入、切号后网格会重排，
+// 卡片坐标会落在视口外（实测 x=1960/2133/2305，视口 1920）——先等落定 + 把横向滚动容器拉回最左，再取坐标。
+const RESET_SCROLL = "(() => { let n = 0; for (const el of document.querySelectorAll('*')) { const s = getComputedStyle(el); if ((s.overflowX === 'auto' || s.overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 4) { if (el.scrollLeft !== 0) { el.scrollLeft = 0; n++ } } } return n })()"
+async function resetScroll() {
+  try { const n = Number(await page.eval(RESET_SCROLL, 15000)); if (n > 0) logLine('RESET-SCROLL ' + n); return n } catch (e) { return 0 }
+}
+// 1.1.11：弹窗 DOM 里有多份同构副本（实测同时存在 x=820 与 x=1936 两个），必须取「可见面积最大」的那份，
+// 否则会拿隐藏副本的坐标误判「弹窗在视口外」。
+const PANEL_RECT = "(() => { const els = [...document.querySelectorAll('.main-vmok-plugin-create-material-list')]; if (!els.length) return 'none'; let best = null, bestArea = 0; for (const el of els) { const r = el.getBoundingClientRect(); const w = Math.min(r.right, innerWidth) - Math.max(r.left, 0); const h = Math.min(r.bottom, innerHeight) - Math.max(r.top, 0); const a = (w > 0 && h > 0) ? w * h : 0; if (a > bestArea) { bestArea = a; best = { x: Math.round(r.x), w: Math.round(r.width) } } } if (!best) return 'none'; return JSON.stringify({ x: best.x, w: best.w, n: els.length, area: Math.round(bestArea) }) })()"
+async function drawerSettled(maxMs) {
+  const t0 = Date.now(); let prev = ''; let same = 0
+  while (Date.now() - t0 < (maxMs || 12000)) {
+    const r = await page.eval(PANEL_RECT, 15000)
+    if (r !== 'none') {
+      const pr = JSON.parse(r)
+      const vw = Number(await page.eval('innerWidth')) || 0
+      // 1.1.10：素材弹窗整体停在视口右侧外（实测 x=1936 / 视口 1920）时卡片坐标全部无效，
+      // 复制链路遇到这种情况是关标签重开；这里直接报错，避免逐卡空转 8s 把整条计划拖到超时。
+      if (vw > 0 && pr.x >= vw - 20) {
+        logLine('DRAWER-OFFSCREEN x=' + pr.x + ' w=' + pr.w + ' vp=' + vw)
+        throw new Error('素材弹窗在视口外（x=' + pr.x + '），需重开标签后重试')
+      }
+      if (r === prev) same++
+      else { same = 0; prev = r }
+      if (same >= 1) { logLine('WAIT-DRAWER ' + r + ' ' + (Math.round((Date.now() - t0) / 100) / 10) + 's'); return true }
+    }
+    await sleep(400)
+  }
+  logLine('WAIT-DRAWER timeout ' + prev)
+  return false
+}
 const CARDS_SIG = "(() => { const CARD = '" + CARD + "'; const ids = []; for (const c of document.querySelectorAll(CARD)) { const w = c.querySelector('[itemid]') || c; ids.push(w.getAttribute('itemid') || '') } return ids.slice(0, 8).join(',') })()"
 const CARDS_JS = "(() => { const CARD = '" + CARD + "'; const out = []; const seen = new Set(); for (const c of document.querySelectorAll(CARD)) { const w = c.querySelector('[itemid]') || c; const id = w.getAttribute('itemid'); if (!id || seen.has(id)) continue; const r = c.getBoundingClientRect(); if (r.width < 10 || r.height < 10) continue; seen.add(id); const cb = c.querySelector('input[type=checkbox]'); const cls = /selected|checked/i.test(String(c.className || '')) ? 1 : 0; out.push({ id, ct: Number(w.getAttribute('createtime') || 0), title: String(w.getAttribute('title') || ''), uid: String(w.getAttribute('authoruid') || ''), sel: cb ? (cb.checked ? 1 : 0) : cls }) } return JSON.stringify(out) })()"
 async function readCards() { try { return JSON.parse(await page.eval(CARDS_JS, 25000)) } catch (e) { return [] } }
@@ -226,8 +264,42 @@ const fmt = (ct) => new Date(ct * 1000 + 8 * 3600 * 1000).toISOString().slice(0,
 const nowSecF = () => Math.floor(Date.now() / 1000)
 const WIN = DAYS * 86400
 
+// 白名单（用户 2026-12-09 定）：补新素材的勾选范围 =「近 N 天新发布」∪「标题命中白名单」，
+// 目的是兜住复制计划时漏勾的素材（漏勾的多发布于 7 天以前，只按近 7 天补不回来）。
+const normTitle = (s) => String(s == null ? '' : s).replace(/[\s\u00a0#＃]+/g, '')
+function loadWhitelist() {
+  const a = argv.find((x) => String(x).indexOf("--whitelist=") === 0)
+  let file = a ? a.slice("--whitelist=".length) : (process.env.QC_WHITELIST || "")
+  if (!file) {
+    try {
+      const dir = path.join(W, "align")
+      const ls = fs.existsSync(dir) ? fs.readdirSync(dir).filter((x) => /^whitelist-.*.json$/.test(x)).sort() : []
+      if (ls.length) file = path.join(dir, ls[ls.length - 1])
+    } catch (e) {}
+  }
+  if (!file) { logLine("WL-NONE 未找到白名单文件，本次只按近 " + DAYS + " 天补"); return { file: "", set: new Set(), rule: null } }
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8"))
+    const set = new Set(Object.keys(j.titles || {}).map(normTitle).filter(Boolean))
+    const rule = loadRule(j)
+    logLine("WL " + path.basename(file) + " titles=" + set.size + " rows=" + rule.size + " key=" + (rule.size ? "title+ct" : "title-only"))
+    return { file, set, rule }
+  } catch (e) { logLine("WL-ERR " + path.basename(file) + " " + String(e.message).slice(0, 60)); return { file: "", set: new Set(), rule: null } }
+}
+const WL = loadWhitelist()
+// 1.1.16：判据 = 标题 + 发布时间消歧（selrule.mjs）；旧白名单文件没有 rows 时回落纯标题
+const clsOfCard = (c) => {
+  if (WL.rule && WL.rule.map && WL.rule.map.size) return classify(WL.rule, c.title, c.ct).cls
+  return (WL.set.size > 0 && !!c.title && WL.set.has(normTitle(c.title))) ? "wl" : "mid"
+}
+const isWL = (c) => clsOfCard(c) === "wl"
 const cardPosFn = (id) => "(() => { const CARD = '" + CARD + "'; const id = " + JSON.stringify(id) + "; const cands = [...document.querySelectorAll(CARD)].filter(x => (x.querySelector('[itemid]') || x).getAttribute('itemid') === id); if (!cands.length) return { err: 'nocard' }; for (const c of cands) { const r = c.getBoundingClientRect(); if (r.width < 10 || r.height < 10) continue; const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2); if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) continue; const e = document.elementFromPoint(x, y); if (!e || !c.contains(e)) continue; return { x, y } } return { err: 'noclick' } })()"
 const isSelFn = (id) => "(() => { const CARD = '" + CARD + "'; const id = " + JSON.stringify(id) + "; const c = [...document.querySelectorAll(CARD)].find(x => (x.querySelector('[itemid]') || x).getAttribute('itemid') === id); if (!c) return -1; if (/selected|checked/i.test(String(c.className || ''))) return 1; const cb = c.querySelector('input[type=checkbox]'); if (cb) return cb.checked ? 1 : 0; return -1 })()"
+// 卡不在视口里（素材弹窗第二屏/横向滚动区外）时先滚进可见区再取坐标，否则点击落空（2026-12-09 照 1.1.6 复制链路补）
+const SCROLLCARD = (id) => "(() => { const CARD = '" + CARD + "'; const id = " + JSON.stringify(id) + "; const cands = [...document.querySelectorAll(CARD)].filter(x => (x.querySelector('[itemid]') || x).getAttribute('itemid') === id); if (!cands.length) return 'nocard'; const v = cands.filter(x => { const r = x.getBoundingClientRect(); return r.width >= 10 && r.height >= 10 }); if (!v.length) return 'tiny'; for (const c of v) { const r = c.getBoundingClientRect(); if (r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth) return 'inview'; try { c.scrollIntoView({ block: 'center', inline: 'center' }) } catch (e) { c.scrollIntoView() } } return 'scrolled' })()"
+// 批量读真实选中态（id → 1/0/-1）：点完按实际状态记账，不再把「点过」当「勾上」
+const SELMAP = "(() => { const SEL = /selected|checked/i, UN = /(un|dis)selected|unchecked|not-selected/i; const k = (e) => String(e.className || ''); const f = (c) => { if (SEL.test(k(c)) && !UN.test(k(c))) return 1; const cb = c.querySelector('input[type=checkbox],input[type=radio]'); if (cb) return cb.checked ? 1 : 0; const ac = c.getAttribute('aria-checked'); if (ac === 'true') return 1; if (ac === 'false') return 0; for (const d of c.querySelectorAll('*')) { const kk = k(d); if (SEL.test(kk) && !UN.test(kk)) return 1 } return -1 }; const out = {}; for (const c of document.querySelectorAll('" + CARD + "')) { const w = c.querySelector('[itemid]') || c; const id = w.getAttribute('itemid'); if (!id) continue; const r = c.getBoundingClientRect(); if (r.width < 10 || r.height < 10) continue; const s = f(c); if (out[id] === undefined || (s === 1 && out[id] !== 1)) out[id] = s } return JSON.stringify(out) })()"
+
 const SCROLL = "(() => { const roots = [...document.querySelectorAll('[class*=create-material]')]; const els = new Set(); for (const r of roots) { let a = r; for (let i = 0; i < 8 && a; i++, a = a.parentElement) els.add(a) } let n = 0; for (const el of els) { if (el === document.body || el === document.documentElement) continue; const rc = el.getBoundingClientRect(); if (!rc || rc.width < 10) continue; const s = getComputedStyle(el); if ((s.overflowX === 'auto' || s.overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 4) { el.scrollLeft = Math.min(el.scrollLeft + Math.round(el.clientWidth * 0.8), el.scrollWidth - el.clientWidth); n++ } if ((s.overflowY === 'auto' || s.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 4 && el.clientHeight > 200) { el.scrollTop = Math.min(el.scrollTop + Math.round(el.clientHeight * 0.6), el.scrollHeight - el.clientHeight); n++ } } return n })()"
 
 async function clickCards(ids) {
@@ -262,8 +334,28 @@ async function clickCandidates(cands) {
     let done = false
     for (let a = 0; a < 3 && !done; a++) {
       if ((await page.eval(isSelFn(c.id))) === 1) { done = true; break }
-      const p = await page.eval(cardPosFn(c.id))
-      if (!p || p.err || typeof p.x !== "number") { await page.eval(SCROLL, 20000); await sleep(500); continue }
+      await page.eval(SCROLLCARD(c.id), 15000)
+      await sleep(180)
+      let p = await page.eval(cardPosFn(c.id))
+      if (!p || p.err || typeof p.x !== "number") {
+        // 1.1.9：卡片暂时在视口外/网格重排中时，最多等 8s 重取坐标（与复制链路一致），仍不行才记失败
+        const tw = Date.now()
+        while (Date.now() - tw < 8000) {
+          await page.eval(SCROLL, 20000); await resetScroll(); await sleep(400)
+          p = await page.eval(cardPosFn(c.id))
+          if (p && !p.err && typeof p.x === 'number') break
+        }
+      }
+      if (!p || p.err || typeof p.x !== "number") {
+        // 1.1.10：勾选中途弹窗滑到视口外，同上——直接报错，不空转
+        const pr2 = await page.eval(PANEL_RECT, 15000)
+        const vw2 = Number(await page.eval('innerWidth')) || 0
+        if (pr2 !== 'none' && vw2 > 0 && JSON.parse(pr2).x >= vw2 - 20) {
+          logLine('DRAWER-OFFSCREEN x=' + JSON.parse(pr2).x + ' at=click')
+          throw new Error('素材弹窗在视口外，需重开标签后重试')
+        }
+        logLine('OUT-OF-VIEW ' + c.id + ' ' + ((p && p.err) || 'nopos')); continue
+      }
       await mouse(p.x, p.y)
       clicked++
       for (let i = 0; i < 12; i++) {
@@ -275,6 +367,17 @@ async function clickCandidates(cands) {
     }
     if (!done) failed.push(c.id)
   }
+  // 点完按真实选中态复核（2026-12-09）：点过但没勾上的算失败，不能静默跳过
+  try {
+    const m = JSON.parse(await page.eval(SELMAP, 20000))
+    for (const c of cands) {
+      const s = m[String(c.id)]
+      const i = failed.indexOf(c.id)
+      if (s === 1) { if (i >= 0) failed.splice(i, 1) } else if (s === 0 && i < 0) failed.push(c.id)
+    }
+    const nowCnt = await page.eval(COUNTER, 15000)
+    if (nowCnt >= 0) cnt = nowCnt
+  } catch (e) { logLine('SELMAP-ERR ' + String(e.message).slice(0, 60)) }
   return { clicked: clicked, failed: failed, counter: cnt }
 }
 async function closeDrawer() {
@@ -299,6 +402,11 @@ async function saveMatlib(lib) {
     const f = path.join(MATLIB, 'plan-' + lib.planId + '.json')
     let prev = null
     try { prev = JSON.parse(fs.readFileSync(f, 'utf8')) } catch (e) { prev = null }
+    // 定点补（--acct）只读部分抖音号：与旧库合并，未读的号原样保留，避免整库被截断（2026-12-09 实测踩坑）
+    if (ACCT.size && prev && Array.isArray(prev.awemes)) {
+      const fresh = new Set(lib.awemes.map((a) => a.name))
+      lib.awemes = prev.awemes.filter((a) => !fresh.has(a.name)).concat(lib.awemes)
+    }
     const prevSet = new Set()
     if (prev && Array.isArray(prev.awemes)) for (const a of prev.awemes) for (const c of (a.cards || [])) prevSet.add(String(c.vid))
     const nowSet = new Set()
@@ -328,25 +436,46 @@ async function scanPlan(plan) {
   } catch (e) {}
   await openDrawer(plan.id)
   const names = await accountTabs()
+  const useNames = ACCT.size ? names.filter((n) => ACCT.has(n)) : names
+  if (ACCT.size) logLine("ACCT-FILTER want=" + [...ACCT].join("|") + " found=" + useNames.length + "/" + names.length)
+  if (ACCT.size && !useNames.length) logLine("ACCT-MISS " + [...ACCT].join("|") + " 不在该计划的抖音号列表里")
   const rec = { planId: plan.id, planName: pname, accounts: [], cand: [], stale: 0, clicked: 0, failed: 0 }
   const lib = { planId: plan.id, planName: pname, aavid: aavid, syncedAt: new Date().toISOString(), source: 'material-popup', awemes: [] }
   let selTab = null
   let prevSig = ''
-  for (const n of names) {
+  const selFix = []
+  for (const n of useNames) {
     const tk = await tabClick(n)
     if (tk !== 'ok') { logLine('TAB-FAIL ' + n + ' ' + tk); rec.tabFail = (rec.tabFail || 0) + 1; continue }
+    await resetScroll()
+    await sleep(1500)
     const cards = await readAllCards(prevSig)
     prevSig = sigOf(cards)
     over('cards ' + n)
-    logLine('ACCT-READ ' + n + ' cards=' + cards.length + ' recent10=' + cards.filter((c) => c.ct > 0 && nowS - c.ct <= 10 * 86400).length)
-    const cand = cards.filter((c) => c.ct > 0 && nowS - c.ct <= WIN && c.sel !== 1)
-    const stale = cards.filter((c) => c.ct > 0 && nowS - c.ct > WIN && c.sel !== 1).length
-    rec.accounts.push({ name: n, cards: cards.length, sel: cards.filter((c) => c.sel === 1).length, cand: cand.length })
+    const clsOf = (c) => clsOfCard(c)
+    const blkCnt = cards.filter((c) => c.sel !== 1 && clsOf(c) === "blk").length
+    logLine("ACCT-READ " + n + " cards=" + cards.length + " recent10=" + cards.filter((c) => c.ct > 0 && nowS - c.ct <= 10 * 86400).length + " wl=" + cards.filter((c) => clsOf(c) === "wl").length + " blk=" + blkCnt)
+    const recent = (c) => c.ct > 0 && nowS - c.ct <= WIN
+    let cand = cards.filter((c) => c.sel !== 1 && clsOf(c) !== "blk" && (recent(c) || clsOf(c) === "wl"))
+    let fbN = 0
+    if (!cand.length && !cards.some((c) => c.sel === 1)) {
+      const ok = cards.filter((c) => clsOf(c) !== "blk")
+      ok.sort((a, b) => (Number(b.ct) || 0) - (Number(a.ct) || 0))
+      cand = ok.slice(0, 3)
+      fbN = cand.length
+      if (fbN) logLine("FALLBACK " + n + " picked=" + fbN)
+    }
+    const stale = cards.filter((c) => c.sel !== 1 && clsOf(c) !== "blk" && !recent(c) && clsOf(c) !== "wl").length
+    rec.blk = (rec.blk || 0) + blkCnt
+    rec.fb = (rec.fb || 0) + fbN
+    rec.accounts.push({ name: n, cards: cards.length, sel: cards.filter((c) => c.sel === 1).length, cand: cand.length, candWl: cand.filter((c) => clsOf(c) === "wl").length, blk: blkCnt, fb: fbN })
+    // 1.1.18 修复：1.1.16 行级替换误删了下面两行，导致素材库被写空
     lib.awemes.push({ name: n, cards: cards.map((c) => ({ vid: String(c.id), uid: String(c.uid || ''), title: String(c.title || ''), ct: Number(c.ct) || 0, sel: c.sel === 1 ? 1 : 0 })) })
     rec.stale += stale
     if (cand.length) {
       for (const c of cand) rec.cand.push({ aweme: n, id: c.id, title: c.title, ct: c.ct })
       if (mode === 'apply') {
+        await resetScroll()
         const r = await clickCandidates(cand)
         rec.clicked += r.clicked
         rec.failed += r.failed.length
@@ -354,7 +483,15 @@ async function scanPlan(plan) {
         for (const c of cand) if (r.failed.indexOf(c.id) < 0) csv({ planId: plan.id, planName: pname, aweme: n, title: c.title, publishTime: fmt(c.ct) })
         logLine('ACCT-SEL ' + n + ' clicked=' + r.clicked + ' counter=' + r.counter + ' failed=' + r.failed.length)
         if (r.counter > 0 && !selTab) selTab = n
+        selFix.push({ name: n, ids: cand.filter((c) => r.failed.indexOf(c.id) < 0).map((c) => String(c.id)) })
       }
+    }
+  }
+  if (mode === "apply" && rec.selAfter > 0) {
+    for (const f of selFix) {
+      const ent = lib.awemes.find((a) => a.name === f.name)
+      if (!ent) continue
+      for (const c of ent.cards) if (f.ids.indexOf(c.vid) >= 0) c.sel = 1
     }
   }
   saveMatlib(lib)
@@ -377,6 +514,24 @@ async function scanPlan(plan) {
       await sleep(350)
     }
     if (!pick) throw new Error('确定按钮不可点（没有可用候选）')
+    const iw = Number(await page.eval('innerWidth')) || 0
+    const ih = Number(await page.eval('innerHeight')) || 0
+    const inView = (o) => !!o && typeof o.x === 'number' && typeof o.y === 'number' && o.x > 0 && o.y > 0 && o.x < iw && o.y < ih
+    if (!inView(pick)) {
+      logLine('SUBMIT-OUT-OF-VIEW ' + pick.x + ',' + pick.y + ' vp=' + iw + 'x' + ih)
+      await resetScroll(); await drawerSettled(8000)
+      let p2 = null
+      for (let i = 0; i < 10; i++) {
+        try {
+          const cs = JSON.parse(await page.eval(SUBMIT_CANDS, 20000))
+          p2 = cs.find((c) => c.inPopup && !c.dis && inView(c)) || cs.find((c) => !c.dis && inView(c)) || null
+        } catch (e) { p2 = null }
+        if (p2) break
+        await sleep(350)
+      }
+      if (!p2) throw new Error('确定按钮在视口外（' + pick.x + ',' + pick.y + '）')
+      pick = p2
+    }
     await mouse(pick.x, pick.y)
     logLine('SUBMIT ' + plan.id + ' at=' + pick.x + ',' + pick.y)
     let closed = 0
@@ -423,7 +578,7 @@ async function main() {
       const r = await scanPlan(p)
       ok++
       if (mode === 'apply') { done.done.push(p.id); fs.writeFileSync(stateF, JSON.stringify(done, null, 1)) }
-      logLine('PLAN ' + p.id + ' accounts=' + r.accounts.length + ' cand=' + r.cand.length + ' clicked=' + r.clicked + ' failed=' + r.failed + ' stale=' + r.stale + ' ' + (r.ms / 1000).toFixed(1) + 's ' + JSON.stringify(r.accounts.map((a) => a.name + ':' + a.cand)))
+      logLine('PLAN ' + p.id + ' accounts=' + r.accounts.length + ' cand=' + r.cand.length + ' clicked=' + r.clicked + ' failed=' + r.failed + ' stale=' + r.stale + ' wl=' + r.cand.filter(isWL).length + ' blk=' + (r.blk || 0) + ' fb=' + (r.fb || 0) + ' ' + (r.ms / 1000).toFixed(1) + 's ' + JSON.stringify(r.accounts.map((a) => a.name + ':' + a.cand)))
     } catch (e) {
       const msg = String(e.message).slice(0, 160)
       errs.push({ id: p.id, err: msg })

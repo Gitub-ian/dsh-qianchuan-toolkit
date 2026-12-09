@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { pickAllOnTarget } from './pick-all.mjs';
+import { loadRule } from './selrule.mjs';
 import { saveMatlib } from './matlib.mjs';
 import { connect, sleep, listPages, browserSend } from '../../live-control/scripts/cdp-lib.mjs';
 // 复制技能固定连 9223 的独立浏览器实例（与 9222 的巡航实例物理隔离，互不抢标签）。
@@ -14,7 +15,6 @@ process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223';
 // 确认单/截图落盘根目录：默认当前工作目录（可移植），需要固定位置时用 QC_WORKDIR 指定。
 // confirm 与 delete 必须在同一个 QC_WORKDIR 下运行，否则找不到确认单。
 const W = process.env.QC_WORKDIR || process.cwd();
-
 // ---------- 删除前确认单（硬闸门）----------
 // 规则（用户 2026-11-20 定）：删除前必须把「搜索该计划 ID 后的单条计划截图」原文发给用户并等其确认；
 // 只读图不算发图。confirm 子命令负责产出截图 + 确认单；delete 没有有效确认单一律拒绝。
@@ -271,6 +271,15 @@ async function cmdDelete() {
   const aavid = process.argv[3], planId = process.argv[4], token = process.argv[5];
   if (!planId) throw new Error('用法: copy.mjs delete <aavid> <planId> <确认单TOKEN>（TOKEN 是第 5 个位置参数，不要写成 --token=xxx）');
   const batch = process.argv.includes('--batch') || process.env.QC_BATCH === '1';
+  // 1.1.13（用户 2026-12-09 定）：批量只在用户亲口打出「批量复制」后放行（先跑 batch-ack）；单条必须用户回「确认删除」（先跑 ack）
+  if (batch) {
+    const bp = path.join(W, 'qc', 'confirm', 'batch-ack.json');
+    let ba = null;
+    try { ba = JSON.parse(fs.readFileSync(bp, 'utf8')) } catch (e) { ba = null }
+    const okAck = ba && ba.phrase === '批量复制' && Date.now() - Number(ba.ts || 0) < 12 * 3600 * 1000;
+    if (!okAck) throw new Error('拒绝批量：没有有效的批量授权（' + bp + '）。用户必须亲口打出「批量复制」，先跑 copy.mjs batch-ack');
+    mark('batch-ack', 'ok');
+  }
   if (!isPlanId(planId)) throw new Error('用法: copy.mjs delete <aavid> <计划ID> <TOKEN>：第 3 个参数必须是数字计划ID，收到 ' + planId);
   // —— 硬闸门：单条人工复制必须有确认单；批量（用户 2026-12-04 定）不需要人工确认
   let receipt = null;
@@ -282,6 +291,7 @@ async function cmdDelete() {
     const rc = JSON.parse(fs.readFileSync(rp, 'utf8'));
     if (rc.planId !== planId) throw new Error('拒绝删除：确认单不属于计划 ' + planId);
     if (rc.token !== token) throw new Error('拒绝删除：TOKEN 与确认单不一致（应为 ' + rc.token + '；TOKEN 必须作为第 5 个位置参数原样传入）');
+    if (!rc.userAck) throw new Error('拒绝删除：确认单没有用户确认语（userAck）。用户回复「确认删除」后，先跑 copy.mjs ack <aavid> <计划ID>');
     if (!fs.existsSync(rc.shot)) throw new Error('拒绝删除：确认截图文件丢失 ' + rc.shot);
     if (Date.now() - rc.ts > RECEIPT_TTL_MS) { mark('receipt-stale', Math.round((Date.now() - rc.ts) / 1000) + 's>5min，改为 reload+重搜'); }
     else { receipt = rc; mark('receipt-ok', rc.shot + ' @ ' + new Date(rc.ts).toISOString()); }
@@ -318,7 +328,8 @@ async function cmdConfirm() {
   if (!planId) throw new Error('用法: copy.mjs confirm <aavid> <planId>');
   if (!isPlanId(planId)) throw new Error('用法: copy.mjs confirm <aavid> <计划ID>：第 3 个参数必须是数字计划ID，收到 ' + planId);
   const page = await connectFor(aavid);
-  await openList(page, aavid);
+  // 1.1.15（用户 2026-12-09 定）：capture 抓完详情后直接在当前列表页截图，不再重载整页。
+  // 只有当前页不是该计划的单条结果时，才重载列表 + 按 ID 搜索（见下方 fallback）。
   // 用户 2026-11-26：进页面先关掉残留的抽屉/弹窗，避免影响操作
   await page.eval('(() => { document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",keyCode:27,bubbles:true})); [...document.querySelectorAll(".aurora-qc-modal-close,.aurora-qc-drawer-close,.semi-icon-close,.semi-modal-close")].forEach(e=>{ try{ e.click() }catch(_){} }); return 1 })()');
   await sleep(600);
@@ -354,8 +365,18 @@ async function cmdConfirm() {
   const outDir = path.join(W, 'qc');
   fs.mkdirSync(outDir, { recursive: true });
   const shot = path.join(outDir, 'confirm-' + planId + '.png');
-  await page.eval('window.scrollTo(0,0)');
+  // 1.1.13（用户 2026-12-09 定）：截图必须能看到计划行本身，否则用户无法确认
+  const rowSel = '(() => { const c=(s)=>(s||"").replace(/ +/g," ").trim(); return [...document.querySelectorAll("tbody tr")].filter(r=>{const t=c(r.innerText); return t.includes(' + JSON.stringify(planId) + ') && t.includes("每日预算") && !t.includes("素材ID")})[0] })()';
+  const scrolled = await page.eval('(() => { const tr = ' + rowSel + '; if (!tr) return "norow"; tr.scrollIntoView({block:"center",inline:"center"}); return "ok" })()');
+  if (scrolled === 'norow') throw new Error('拒绝出确认图：滚到计划行失败（行不存在）');
+  await sleep(600);
+  const vis = await page.eval('(() => { const tr = ' + rowSel + '; if (!tr) return "norow"; const r = tr.getBoundingClientRect(); return (r.top >= 0 && r.bottom <= innerHeight && r.height > 20) ? "in" : "out" })()');
+  if (vis !== 'in') throw new Error('ROW-NOT-VISIBLE 计划行不在视口内（' + vis + '），拒绝出确认图');
+  await page.eval('(() => { const tr = ' + rowSel + '; if (!tr) return 0; tr.style.outline = "3px solid #ff2d55"; tr.style.outlineOffset = "-3px"; tr.style.background = "#fff1f3"; return 1 })()');
+  await sleep(300);
+  mark('confirm-row-visible', vis);
   await page.shot(shot);
+  await page.eval('(() => { for (const t of document.querySelectorAll("tbody tr")) { t.style.outline = ""; t.style.outlineOffset = ""; t.style.background = "" } return 1 })()');
   const ts = Date.now(), token = tokenFor(planId, ts, shot);
   fs.mkdirSync(path.dirname(receiptPath(planId)), { recursive: true });
   fs.writeFileSync(receiptPath(planId), JSON.stringify({ planId, aavid, ts, shot, token, rowText: row }, null, 1));
@@ -631,7 +652,7 @@ function loadWhitelist() {
   if (!file) return null;
   const j = JSON.parse(fs.readFileSync(file, 'utf8'));
   const titles = new Set(Object.keys(j.titles || {}));
-  if (!titles.size) throw new Error('白名单文件里没有 titles: ' + file);
+  if (!titles.size && !j.rows) throw new Error('白名单文件里没有 titles/rows: ' + file);
   const days = Number((j.rule && j.rule.recentDays) || 7);
   // 同名标题 → 白名单里的多个「素材创建时间」（毫秒）；pick-all 用它在同名卡片里挑最接近的一张
   const ctMap = new Map();
@@ -640,7 +661,9 @@ function loadWhitelist() {
     const ms = raw.map((s) => Date.parse(String(s).replace(' ', 'T'))).filter((n) => Number.isFinite(n));
     if (ms.length) ctMap.set(t, ms);
   }
-  return { file, titles, ctMap, cutoff: Date.now() - days * 86400000, days, auto, dry: process.env.QC_WL_DRYRUN === '1' };
+  // 1.1.16：附带 rows 判据（标题 + 发布时间消歧，含黑名单）
+  const rule = j.rows ? loadRule(j) : null;
+  return { file, titles, ctMap, cutoff: Date.now() - days * 86400000, days, auto, dry: process.env.QC_WL_DRYRUN === '1', rule };
 }
 // 用户 2026-12-04 定：白名单模式（默认）新建的计划名统一加 bmd 后缀
 function wlPlanName(name) {
@@ -902,10 +925,30 @@ async function cmdClick() {
   mark('locate', JSON.stringify({ text: text, domLeaves: domCount, shadowTextNodes: shadowHit }));
   if (!dry) mark('click', JSON.stringify(await clickByText(page, text)));
 }
-const table = { all: cmdAll, confirm: cmdConfirm, search: cmdSearch, verify: cmdSearch, delete: cmdDelete, create: cmdCreate, materials: cmdMaterials, publish: cmdPublish, click: cmdClick };
+// 1.1.13：用户确认语落盘。ack 只在用户回复「确认删除」后单独调用；batch-ack 只在用户亲口打出「批量复制」后调用
+async function cmdAck() {
+  const planId = process.argv[4];
+  if (!planId || !isPlanId(planId)) throw new Error('用法: copy.mjs ack <aavid> <计划ID>：第 4 个参数必须是数字计划ID');
+  const rp = receiptPath(planId);
+  if (!fs.existsSync(rp)) throw new Error('没有确认单 ' + rp + '，先跑 confirm');
+  const rc = JSON.parse(fs.readFileSync(rp, 'utf8'));
+  rc.userAck = { ts: Date.now(), phrase: '确认删除' };
+  fs.writeFileSync(rp, JSON.stringify(rc, null, 1));
+  mark('ack', 'ok ' + planId);
+}
+async function cmdBatchAck() {
+  const dir = path.join(W, 'qc', 'confirm');
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, 'batch-ack.json');
+  fs.writeFileSync(f, JSON.stringify({ phrase: '批量复制', ts: Date.now() }, null, 1));
+  mark('batch-ack', 'written ' + f);
+}
+const table = { all: cmdAll, confirm: cmdConfirm, search: cmdSearch, verify: cmdSearch, delete: cmdDelete, create: cmdCreate, materials: cmdMaterials, publish: cmdPublish, click: cmdClick, ack: cmdAck, 'batch-ack': cmdBatchAck };
 const cmd = process.argv[2];
 if (!table[cmd]) { console.log('usage: node copy.mjs <all|confirm|search|delete|create|materials|publish|verify|click> ...')
   console.log('  all <aavid> <params.json>   一条龙：新建+发布+素材')
-  console.log('  confirm <aavid> <计划ID>    出确认截图+确认单（删除前置）')
+  console.log('  confirm <aavid> <计划ID>    出确认截图+确认单（删除前置）');
+  console.log('  ack <aavid> <计划ID>        用户回「确认删除」后写入 userAck（delete 前置）');
+  console.log('  batch-ack                   用户亲口打出「批量复制」后写入批量授权（--batch 前置，12 小时有效）');
   console.log('  materials <aavid> <计划ID> [params.json] [--dry]  详情抽屉加素材'); process.exit(2); }
 try { await table[cmd](); mark('done'); process.exit(0) } catch (e) { console.log('ERR ' + e.message); process.exit(3) }
