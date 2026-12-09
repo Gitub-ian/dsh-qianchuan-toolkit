@@ -20,6 +20,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { notify } from './notify.mjs'
+import { readState } from './runstate.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const HOME = process.env.QC_HOME || path.join(here, '..', 'prod')
@@ -83,7 +84,16 @@ async function cdpOk() {
   } catch (e) { return false }
 }
 
+// 暂停即退出：看门狗是「故障时拉起守夜」的角色，用户说暂停时必须闭嘴，
+// 不能把「被杀」当成故障去修，否则会被反复拉起、反复通知。
+function pausedNow() {
+  const st = readState(HOME)
+  return st.mode !== 'running' ? st : null
+}
+
 function startSupervisor() {
+  const st = pausedNow()
+  if (st) { log('巡航已暂停（' + st.mode + '），不拉起守夜'); return 0 }
   try {
     const out = fs.openSync(P('supervisor.out.log'), 'a')
     const child = spawn(process.execPath, [SUPERVISOR, '--start', START, '--end', END], { stdio: ['ignore', out, out], env: { ...process.env, QC_HOME: HOME }, detached: true, windowsHide: true })
@@ -142,6 +152,11 @@ if (ONCE) {
   process.exit(r.ok ? 0 : 1)
 }
 
+{
+  const st = readState(HOME)
+  if (st.mode !== 'running') { log('巡航状态=' + st.mode + '，看门狗不启动（直接退出）'); process.exit(0) }
+}
+
 // 单实例
 const lock = P('watchdog.pid')
 try {
@@ -153,6 +168,7 @@ process.on('exit', () => { try { if (String(fs.readFileSync(lock, 'utf8')).trim(
 
 log('看门狗启动：窗口 ' + START + ' ~ 次日 ' + END + '，每 ' + Math.round(INTERVAL / 1000) + ' 秒检查一次（数据目录 ' + HOME + '）')
 for (;;) {
+  { const st = readState(HOME); if (st.mode !== 'running') { log('巡航已暂停（' + st.mode + '），看门狗退出'); process.exit(0) } }
   if (!inWindow()) { await sleep(Math.min(Math.max(60000, nextStart() - Date.now()), 30 * 60000)); continue }
   let r
   try { r = await check() } catch (e) { log('检查异常：' + e.message); r = { ok: true } }

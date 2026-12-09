@@ -14,6 +14,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { notify } from './notify.mjs'
+import { readState } from './runstate.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const HOURLY = process.env.QC_HOURLY || path.join(here, 'hourly.mjs')
@@ -71,7 +72,12 @@ function watchdogAlive() {
     return true
   } catch (e) { return e.code === 'EPERM' }
 }
+function pausedNow() {
+  const st = readState(HOME)
+  return st.mode !== 'running' ? st : null
+}
 function ensureWatchdog() {
+  if (pausedNow()) return
   if (!fs.existsSync(WATCHDOG)) return
   if (watchdogAlive()) return
   try {
@@ -135,10 +141,17 @@ try {
   fs.writeFileSync(pidFile, String(process.pid))
 } catch { /* 忽略 */ }
 process.on('exit', () => { try { if (String(fs.readFileSync(path.join(HOME, 'supervisor.pid'), 'utf8')).trim() === String(process.pid)) fs.unlinkSync(path.join(HOME, 'supervisor.pid')) } catch { /* 忽略 */ } })
+{
+  const st = readState(HOME)
+  if (st.mode !== 'running') { log('巡航状态=' + st.mode + '，守夜进程不启动（直接退出）'); process.exit(0) }
+}
 log('守夜进程启动：每天 ' + START + ' 开始，次日 ' + END + ' 收工（数据目录 ' + HOME + '）')
 ensureWatchdog()
+// 暂停即自杀：即使外部没杀干净，30 秒内也会自己退出
+setInterval(() => { const st = readState(HOME); if (st.mode !== 'running') { log('巡航已暂停（' + st.mode + '），守夜进程退出'); process.exit(0) } }, 30000)
 setInterval(() => { try { ensureWatchdog() } catch (e) { /* 忽略 */ } }, 120000)
 for (;;) {
+  { const st = readState(HOME); if (st.mode !== 'running') { log('巡航已暂停（' + st.mode + '），守夜进程退出'); process.exit(0) } }
   const w = nextWindow()
   if (!w.inWindow) {
     log('不在窗口内，睡到 ' + fmt(w.start))

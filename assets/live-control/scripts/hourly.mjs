@@ -17,6 +17,7 @@ import { expr, setExprVariant } from './expr-util.mjs'
 import { runControl } from './control-lib.mjs'
 import { ensureAccount, ensureTabFor, listUrl, detailUrl } from './account-lib.mjs'
 import { loadTargets, paths, resolveRule, groupByAccount, judgeHourly, appendJsonl, entryLabel, deliveringAccount } from './store.mjs'
+import { readState } from './runstate.mjs'
 import { notify } from './notify.mjs'
 
 const argv = process.argv.slice(2)
@@ -760,6 +761,17 @@ if (WATCH) {
   process.on('exit', () => { try { if (String(fs.readFileSync(lockFile, 'utf8')).trim() === String(process.pid)) fs.unlinkSync(lockFile) } catch { /* 忽略 */ } })
 }
 
+// 暂停闸门：看门狗/守夜可能没被杀干净，巡航本体自己每 15 秒查一次总开关，
+// 只要不是 running 就立刻退出——不写心跳、不再发通知。
+if (WATCH) {
+  const tick = () => {
+    const st = readState(P.home)
+    if (st.mode !== 'running') { log('巡航状态=' + st.mode + '，巡航退出'); process.exit(0) }
+  }
+  setInterval(tick, 15000)
+  tick()
+}
+
 if (START_AT_MS) {
   const ms = Math.max(0, START_AT_MS - Date.now())
   log('定时启动：等到 ' + new Date(START_AT_MS).toLocaleString('zh-CN') + ' 才开始巡航（约 ' + Math.round(ms / 60000) + ' 分钟后）')
@@ -777,6 +789,7 @@ try { await pageFor(groups[0].account) } catch (e) {
 const extras = []
 try {
   for (let i = 1; i <= MAX_ROUNDS; i++) {
+    { const st = readState(P.home); if (st.mode !== 'running') { log('巡航状态=' + st.mode + '，巡航退出'); process.exit(0) } }
     const roundStart = Date.now()
     log('=== 第 ' + i + '/' + MAX_ROUNDS + ' 轮 ' + new Date().toLocaleString('zh-CN') + (DRY ? ' [dry-run]' : '') + ' ===')
     const recs = []

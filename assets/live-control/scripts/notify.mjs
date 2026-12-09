@@ -13,6 +13,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { pathToFileURL } from 'node:url'
+import { readState } from './runstate.mjs'
 
 export const LEVEL = { info: 'info', warn: 'warn', error: 'error' }
 
@@ -100,6 +101,14 @@ async function sendQQ(ch, title, text) {
 
 /** 送达一条通知。任何通道都失败也不抛错（控量流程不能因为通知挂掉）。 */
 export async function notify({ dir, title, text, level = 'info', event = 'event', targets = [], say = () => {} }) {
+  // 暂停闸门：只要数据目录里有 run-state.json 且不是 running，巡航消息一律不发。
+  // （没有该文件的历史目录——例如复制技能的 qc 目录——不受影响；manual/test 是人工触发，照发。）
+  const st = readState(dir)
+  const hasState = fs.existsSync(path.join(dir, 'run-state.json'))
+  if (hasState && st.mode !== 'running' && event !== 'manual' && event !== 'test') {
+    say('巡航状态=' + st.mode + '，已暂停：本条通知不发送（' + event + '）')
+    return { delivered: false, suppressed: true, mode: st.mode, tried: [] }
+  }
   const cfg = loadNotifyConfig(dir)
   const rec = { ts: nowIso(), event, level, title, text, targets }
   try { fs.appendFileSync(path.join(dir, 'notifications.jsonl'), JSON.stringify(rec) + '\n') } catch (e) {}

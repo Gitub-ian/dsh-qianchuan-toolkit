@@ -1,5 +1,15 @@
 # 更新日志
 
+## 1.1.19（2026-12-09）
+
+- 新增总开关 `run-state.json`（`runstate.mjs`）：`running` / `paused` / `scheduled`，为巡航唯一权威。用户说「暂停」时先写 paused 再结束进程，此后任何组件自检到非 running 都立即退出——不再出现「看门狗把暂停当成故障，每 60 秒重新拉起并推送已中断/已恢复」的循环。
+- 看门狗 `watchdog.mjs`：启动前、每轮循环前、拉起守夜前都检查开关；暂停时直接退出且不拉起守夜。
+- 守夜 `daily-supervisor.mjs`：启动时非 running 直接退出；运行中每 30 秒自检，暂停即自杀；不再拉起看门狗。
+- 盯盘 `hourly.mjs`：--watch 模式启动即自检，运行中每 15 秒 + 每轮前自检，暂停即退出，不写心跳。
+- 通知 `notify.mjs`：数据目录存在 run-state.json 且非 running 时，巡航类通知（事件非 manual/test）一律丢弃并返回 suppressed:true；没有该文件的历史目录不受影响。
+- 定时器 `schedule-supervisor.mjs` 重写：把开关写为 scheduled，等待期间零动作、零通知；到点再写 running 并起守夜；等待中发现被改成 paused/running 则自动退出。
+- 新增 `qc-live/start-cruise.mjs` / `stop-cruise.mjs` 与 `autostart/start-cruise.cmd` / `stop-cruise.cmd`：开启=写 running+起守夜；暂停=写 paused→杀看门狗→定时器→守夜→盯盘（固定顺序，禁止先删 pid 文件）。
+
 ## 1.1.18（2026-12-09）
 
 - 修复 1.1.16 引入的回归：`newmat.mjs` 账号循环内 `lib.awemes.push(...)` 与 `rec.stale += stale` 两行在行级替换时被误删，导致每次 apply 写素材库都是空 awemes，saveMatlib 把 align/matlib/plan-*.json 覆盖成空（12-09 晚 45 条在投计划台账被清空，页面素材与线上计划未受影响）。
