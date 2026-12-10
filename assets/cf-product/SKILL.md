@@ -1,4 +1,4 @@
-# 千川乘方「推商品」技能包（计划复制 / 补素材 / 素材核对）
+# 千川乘方「推商品」技能包（计划复制 / 补素材 / 素材核对 / 定点补素材）
 
 ## 最高原则（铁律 · 任何模型使用本插件都必须遵守 · 违反即事故）
 
@@ -9,16 +9,27 @@
 5. **任何偏离先报批**：改参数、改步骤、改选择方式、改脚本，都必须先讲清楚并经用户同意；未经允许不得改脚本。
 6. **不得用「省时间」「我觉得更快」作为绕过脚本的理由**；判断不了就停下来问，不许猜。
 
-## 三个功能（一个技能装三件事）
+## 四个功能（一个技能装四件事）
 
 | 功能 | 用户怎么说 | 主脚本 | 看哪一节 |
 |---|---|---|---|
 | 计划复制 | 复制这条计划 / 重建计划 / 改 ROI 后复制 / 批量复制 | `copy.mjs`（search/confirm/delete/all/materials）、`batch-copy.sh` | 第 2 节「六阶段流程」 |
 | 补素材 | 新素材添加 / 把新发布的视频补进在投计划 | `newmat.mjs scan\|apply` | 「新发布素材自动加投」 |
 | 素材核对 | 这条视频加了没 / 对齐表查一下 / 素材有没有漏加 | `align.mjs` + `db.mjs`（读素材库表单） | 「素材核对」 |
+| 定点补素材 | 按这张表补素材 / 定点补素材 / 对齐表里有几条没加，补一下 | `align-add.mjs`（report\|plan\|apply\|back） | 「定点补素材」 |
 
-三个功能共用一套浏览器会话（9223）与同一个工作目录（`QC_WORKDIR`，默认当前目录）：加投流水写 `$QC_WORKDIR/newmat/`，素材库/白名单/报表写 `$QC_WORKDIR/align/`，确认单与截图写 `$QC_WORKDIR/qc/`。
+四个功能共用一套浏览器会话（9223）、同一个工作目录（`QC_WORKDIR`，默认当前目录）：加投流水写 `$QC_WORKDIR/newmat/`，素材库/白名单/报表写 `$QC_WORKDIR/align/`，确认单与截图写 `$QC_WORKDIR/qc/`。
 
+## 素材生产线总览（四条路径怎么选）
+
+这四条是同一件事的四个环节，共用同一批数据（`align/matlib/` 素材库、`align/plans-live-*.json` 在投清单、`align/whitelist-*.json` 黑/白口径、`qc/links-cache.json` 短链缓存）和同一套判据（`scripts/selrule.mjs`）。**口径只在这四处改，四条路径同时生效，不要在某一路另写一套。**
+
+| 你要干的事 | 走哪条 | 动页面吗 | 细节 |
+|---|---|---|---|
+| 复制一条在投计划（改 ROI / 换素材后重建） | `copy.mjs` / `batch-copy.sh` | 动 | 本文「六阶段流程」 |
+| 某达人近期发的新素材补进在投计划 | `newmat.mjs apply` | 动 | 本文「新发布素材自动加投」 |
+| 核对一批视频到底加没加 | `snapshot.mjs` + `db.mjs` + `align.mjs` / `align-links.mjs` | 不动 | 本文「素材核对」 |
+| 给一张素材上传对齐表，把没加的补上并回写 | `align-add.mjs` | 动（第 3 步 apply） | `references/08-定点补素材.md` |
 ## 三个表单（数据文件）
 
 | 表单 | 谁产生 | 落在哪 | 用途 |
@@ -470,6 +481,7 @@ node scripts/pick-all.mjs "抖音号名1,抖音号名2,...,抖音号名N"
 | `scripts/snap2records.mjs` | 快照 JSONL → `align/snap-records/records-*.csv`，供 `db.mjs` 并入在投素材库 |
 | `scripts/db.mjs` | 建/更新素材库：`build`（读 records-*.csv → `align/db.json`）/ `stats` |
 | `scripts/align.mjs` | 对「素材上传对齐表」逐行判定已添加/未添加，出三 sheet 报表 |
+| `scripts/align-links.mjs` | 同上，但**按视频ID精确比对**（解析 v.douyin.com 短链取真实视频ID），对齐表带短链时首选（1.1.20+） |
 | `scripts/xlsx.mjs` | 零依赖 xlsx 读写（readXlsx / writeXlsx），白名单表单与素材库表单共用 |
 
 > **落盘位置**：确认单与删除前截图写在 `$QC_WORKDIR/qc/`（`QC_WORKDIR` 不设时用当前工作目录）。`confirm` 与 `delete` 必须在同一目录/同一 `QC_WORKDIR` 下执行，否则 delete 会以「没有确认单」拒绝；跨会话协作时两边各自指向自己的工作区即可，互不弹授权。
@@ -575,6 +587,23 @@ node scripts/matlib-xlsx.mjs --out=xxx.xlsx  # 指定输出
 
 ---
 
+## 定点补素材（对齐表 → 只补那几条 → 回传表）
+
+用户丢一张「素材上传对齐表」（带货产品 / 负责人 / 达人昵称 / 抖音分享短链），回他一张带「处理情况」的回传表。四步，只有 `apply` 动页面：
+
+```bash
+node scripts/align-add.mjs report "<对齐表.xlsx>" [--no-fetch]
+node scripts/align-add.mjs plan "<对齐表.xlsx>"
+node scripts/align-add.mjs apply "<对齐表.xlsx>" [--only=行号] [--limit=N]
+node scripts/align-add.mjs back "align/定点补素材-判定-<日期>.json"
+```
+
+- **定位按「商品 × 抖音号」**，不按「商品 × 负责人最新」（后者 12-10 实测取错 7 条计划，全 `ACCT-MISS`）。
+- 判据与 `copy.mjs` / `newmat.mjs` 同一套（`selrule.mjs`）：黑名单永不勾，其余按用户给的表补。
+- `apply` 一组一条、串行、真实鼠标点击；跑完回读素材库该 vid `sel===1` 才算已添加；状态写 `align/align-add-state.json`，可断点续跑。
+- 浏览器必须停在「计划视图 → 商品自选」；卡住先 `node qc/dev/reopen-tab.cjs` 关标签重开，不要改脚本。
+
+完整口径（定位四级、状态表、日志→状态映射、已知坑）见 `references/08-定点补素材.md`。
 ## 素材核对（原 `qianchuan-material-align` 技能，1.1.0 起并入）
 
 ### 一句话用途
@@ -621,6 +650,15 @@ node scripts/align.mjs check <对齐表.xlsx> \
   [--out=结果.xlsx] [--json=结果.json] [--records=DIR] [--db=db.json] \
   [--exclude=2026-12-02T04:38] [--sim=0.72]
 node scripts/align.mjs report <对齐表.xlsx> --json=结果.json   # 只出数据，不写 xlsx
+
+对齐表的「视频链接」是抖音分享短链时，优先用视频ID精确核对（1.1.20+）：
+
+```bash
+node scripts/align-links.mjs check <对齐表.xlsx> [--out=结果.xlsx] [--json=结果.json] [--no-fetch]
+```
+
+判定四态：`已添加`（卡片存在且 sel=1）/ `库里有但未勾选`（卡片在计划里但没勾）/ `未添加`（素材库里没有这个视频ID）/ `短链解析失败`。短链解析走手机 UA 抓 302，结果缓存到 `$QC_WORKDIR/qc/links-cache.json`。
+回执样例：`ALIGN-LINKS rows=33 added=25 unsel=1 miss=7 failed=0 plans=55 vids=3760 cards=4709`。
 ```
 
 默认输出 `$QC_WORKDIR/align/对齐核对结果-<日期>.xlsx`。回执行样例：

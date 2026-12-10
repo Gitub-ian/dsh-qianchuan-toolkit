@@ -1,5 +1,24 @@
 # 更新日志
 
+## 1.1.22（2026-12-10）
+
+- **定点补素材并入 `qianchuan-cf-product`**（撤销 1.1.21 的独立第三技能 `qianchuan-align-add`）：脚本移到 `assets/cf-product/scripts/align-add.mjs`（同目录 import，不再需要 `ALIGN_ADD_SCRIPTS` 环境变量），口径写进 `assets/cf-product/references/08-定点补素材.md`，SKILL.md 顶部加「素材生产线总览」路由表。理由：计划复制 / 补素材 / 素材核对 / 定点补素材是同一批数据、同一套判据（selrule）的四个环节，拆成两个技能必然重复写口径、迟早漂（12-10 定点那版漏黑名单即此）。
+
+- 新增第四个能力：**定点补素材**（`align-add.mjs`）。输入一张素材上传对齐表，输出一张带「处理情况」的回传表。
+- 新脚本 `assets/cf-product/scripts/align-add.mjs` 四个子命令：
+  - `report`：短链解析成视频ID（复用 align-links.mjs，缓存 qc/links-cache.json）→ 与素材库精确比对 → 判状态（已添加 / 待补 / 待核 / 黑名单跳过 / 需手动加抖音号 / 素材未就绪 / 未勾上）；出四表 xlsx（对齐明细 / 待补清单 / 需人工 / 统计）。
+  - `plan`：把待补行归并成「计划 × 抖音号」执行清单并打印（不动页面）。
+  - `apply`：逐组调 newmat.mjs apply --plan --acct（一组一条、串行、真实鼠标点击），每组跑完回读素材库 sel 复核；状态写 align/align-add-state.json（断点续跑）；原始输出追加 newmat/align-add-<日期>.log。
+  - `back`：把判定表 + 执行状态合并成回传表，处理情况四类：已添加 / 素材未就绪，需手动 / 需手动：计划里加抖音号 / 未勾上（卡片在但点不动），另加黑名单跳过与超时。
+- **定位规则改为「商品 × 抖音号」**：12-10 实测按「商品 × 负责人最新」选计划，7 条计划全部 ACCT-MISS（账号不在该计划里）；同一商品同一抖音号在投计划唯一，按它定位才准。
+- 判据与 copy.mjs / newmat.mjs 统一（selrule.mjs）：黑名单永不勾，其余以用户给的表为准。
+- 不再注册独立技能：lib/index.js 仍是两个技能；cf-product SKILL.md 沿用铁律六条，并加一节「定点补素材」指向 references/08。
+## 1.1.20（2026-12-10）
+
+- 新增 `scripts/align-links.mjs`：素材上传对齐表按**视频ID精确比对**。把分享短链 `v.douyin.com/xxx` 用手机 UA 抓 302，取 `iesdouyin.com/share/video/<id>` 里的视频ID，再与 `align/matlib/plan-*.json` 卡片 `vid` 精确比对，判定「已添加 / 库里有但未勾选 / 未添加 / 短链解析失败」。
+- 为什么要它：分享文案的标题会被抖音截断成「…」，`align.mjs` 只能按昵称+标题片段模糊匹配（12-10 实测 33 行只判出 6 条已添加）；换成视频ID后 33/33 解析成功、判出 25 条已添加。
+- 短链解析结果缓存在 `$QC_WORKDIR/qc/links-cache.json`，重复运行不再请求抖音（`--no-fetch` 只读缓存）。
+- 用法：`node scripts/align-links.mjs check <对齐表.xlsx> [--out=结果.xlsx] [--json=结果.json] [--matlib=DIR] [--cache=FILE] [--timeout=15000] [--no-fetch]`，输出三 sheet：对齐明细 / 未添加清单 / 统计。
 ## 1.1.19（2026-12-09）
 
 - 新增总开关 `run-state.json`（`runstate.mjs`）：`running` / `paused` / `scheduled`，为巡航唯一权威。用户说「暂停」时先写 paused 再结束进程，此后任何组件自检到非 running 都立即退出——不再出现「看门狗把暂停当成故障，每 60 秒重新拉起并推送已中断/已恢复」的循环。
