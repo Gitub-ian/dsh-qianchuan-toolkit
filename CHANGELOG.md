@@ -1,5 +1,12 @@
 # 更新日志
 
+## 1.1.25（2026-12-11）
+
+- **三处素材添加统一「读卡」（用户 2026-12-11 选 C 方案）**：计划复制（`copy.mjs` → `pick-all.mjs`）、补素材（`newmat.mjs`）、定点补（`align-add.mjs` → `newmat.mjs`）原来各自写一套读卡/等卡，1.1.24 的提速只落在 `newmat.mjs` 一条链路上，复制链路每号仍固定多等 1.5 秒 + 空转滚动。抽出 `assets/cf-product/scripts/matcards.mjs` 作为唯一实现：`waitCards()`（150ms 轮询卡片数、空号「暂无可选视频」1.2s 判空、6s 上限记 `ACCT-SLOW`）、`collectCards()`（卡数 ≥12 补读一屏，读不到才回落老滚动循环）、`readCards()`、`POLL_JS`、`SCROLL_STEP`。点击与提交逻辑一概不动（勾选真实态校验是安全线）。
+- 复制链路（`pick-all.mjs`）改用 `matcards.waitCards()`：去掉写死的 `sleep(1500)` 与 `pollCards`，每号只等卡真正出现。改前实测 6.6 / 7.9 / 5.5 秒每号（19 / 20 / 6 个号的计划）。
+- **修 `copy.mjs all` 发布后加素材要二次导航、且可能连错标签页**：原来 `cmdAll` 自己 `connectFor` + `openList` 找到新计划行，然后重新分发 `materials --row-ready`，`cmdMaterials` 又 `connectFor` 一次（按 URL 里的 aavid 猜标签页）；浏览器同时有多个 overall-prom 标签时（reopen-tab 留下的）会连到另一个标签页，`rowState` 得到 rows:0 / rows:10，报「当前界面不是目标计划行」中止，用户侧表现为列表加载两次。现在 `cmdAll` 把握着的 page 直接交给素材阶段（`PREPAGE`），不重连、不二次导航；`--row-ready` 校验失败时先按计划名重搜一次兜底，不再直接中止。
+- 版本号 1.1.25；验证方式：对在投计划跑 `copy.mjs materials <aavid> <计划ID> <params> --picktest`（勾完取消、不提交），对比每号耗时。
+
 ## 1.1.24（2026-12-11）
 
 - 素材弹窗读卡提速（用户 2026-12-11 批准）：实测同一抽屉里卡片是一次性全渲染（30 张卡的号也是 0→30 一步到位，滚到底新增 0 张），原来每个号都把整列滚 12 屏纯属白滚。

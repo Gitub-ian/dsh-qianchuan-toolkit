@@ -14,6 +14,8 @@ import { pathToFileURL } from 'node:url'
 //   5) 全部号点完，一次性点「确定」提交；不再二次进弹窗、不再翻抽屉核对
 import fs from 'node:fs'
 import { classify } from './selrule.mjs'
+// 1.1.25：读卡统一走 matcards.mjs（与 newmat/定点补同一实现）
+import { waitCards as matWait, collectCards as matCollect } from './matcards.mjs'
 
 // 复制技能固定连 9223 的独立浏览器实例（与 9222 的巡航实例物理隔离，互不抢标签）。
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223'
@@ -166,8 +168,9 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows, wlOpt) {
     for (let i = 0; i < 4 && r !== 'OK'; i++) { await sleep(900); r = await ev(c, clickTab(name)) }
     if (r !== 'OK') { log.push({ name, err: r }); continue }
     await ev(c, resetScroll)
-    let ids = await pollCards(c, 8000)
-    if (ids.length) { await sleep(1500); ids = await ev(c, listCards) }
+    const wc = await matWait(ad(c), { maxMs: 8000 })
+    let ids = wc.cards.map((x) => String(x.id))
+    if (wc.slow) console.log('ACCT-SLOW ' + name + ' ' + wc.ms + 'ms no-card')
     const before = await ev(c, getSel)
     if (DUMP) {
       try {
@@ -280,7 +283,12 @@ export async function pickAllOnTarget(target, names, onlyIds, onlyRows, wlOpt) {
 // 同名标题（同一条创意多次上传）只勾「创建时间与白名单最接近」的那一张，其余打 SKIP-DUP。
 // 两段式：先只读滚动把当前号的卡片全部读出来，再定 winners，最后交给 selectCards 统一点击
 // （selectCards 自带多轮滚动、已选跳过、绝不二次点击开关式复选框）。
+const ad = (c) => ({ ev: (e) => ev(c, e) })
 async function collectCards(c, maxMs) {
+  const r = await matCollect(ad(c), { maxMs: maxMs || 45000 })
+  return r.cards
+}
+async function collectCardsLegacy(c, maxMs) {
   const seen = new Map()
   let idle = 0
   const t0 = Date.now()

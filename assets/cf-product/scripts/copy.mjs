@@ -678,8 +678,14 @@ async function addMaterialsViaDrawer(page, aavid, planId, names, opts = {}) {
   if (opts.rowReady) {
     await page.eval(INJECT);
     const rs = await rowState(page, planId, { loose: true });
-    if (rs !== 'ok') throw new Error('素材阶段：当前界面不是目标计划行（' + rs + '），拒绝继续');
-    mark('row-ready', 'skip-search');
+    if (rs === 'ok') mark('row-ready', 'skip-search');
+    else if (opts.planName) {
+      mark('row-ready-miss', rs + ' -> by-name');
+      await openList(page, aavid);
+      const pick = await openRowByName(page, opts.planName);
+      planId = pick.id;
+      mark('plan-by-name', planId + ' ' + opts.planName);
+    } else throw new Error('素材阶段：当前界面不是目标计划行（' + rs + '），拒绝继续');
   } else if (opts.planName) {
     await page.eval(INJECT);
     if (await rowState(page, planId, { loose: true }) === 'ok') { mark('name-reuse', 'skip-search'); }
@@ -756,6 +762,8 @@ async function addMaterialsViaDrawer(page, aavid, planId, names, opts = {}) {
   return res
 }
 
+// 1.1.25：cmdAll 发布后已经拿着一页正确的列表页，素材阶段直接复用，不再 connectFor 猜标签页/二次导航
+let PREPAGE = null;
 async function cmdMaterials() {
   const aavid = process.argv[3];
   let planId = process.argv[4];
@@ -795,7 +803,9 @@ async function cmdMaterials() {
     mark('dry', JSON.stringify({ hit: hit, chip: chip, drawer: drawer, names: names.length }));
     return
   }
-  const page = await connectFor(aavid);
+  const page = PREPAGE || await connectFor(aavid);
+  if (PREPAGE) mark('page-reuse', 'from-all');
+  PREPAGE = null;
   await page.eval(INJECT);
   const prePick = ['nav-done','injected','page-ready','tabs','search-box','list-ready','search-unique','material-tab','drawer-material','material-src','material-type','popup','popup-offscreen'];
   let res;
@@ -863,6 +873,7 @@ async function cmdAll() {
   mark('new-plan', newId + ' ' + wantName);
   const matArgs = onlyFlag ? ['materials', aavid, newId, paramsFile, '--only', '--row-ready'] : ['materials', aavid, newId, paramsFile, '--row-ready'];
   if (wlFlag) matArgs.push(wlFlag);
+  PREPAGE = page;
   process.argv = argv0.concat(matArgs);
   await cmdMaterials()
 }
