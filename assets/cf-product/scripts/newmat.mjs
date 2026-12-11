@@ -260,6 +260,34 @@ async function readAllCards(prev) {
   } catch (e) { logLine('DEEP-ERR ' + String(e.message).slice(0, 80)) }
   return cards
 }
+// 1.1.24（2026-12-11 实测）卡片是一次性全渲染：30 张卡的号也是 0→30 一步到位，滚到底新增 0 张；
+// 空号 1.45–1.67 秒就出现「暂无可选视频」文案，非空号一次都不会闪。所以读卡不用滚动，等服务端给结果即可。
+const WAIT_MS = Number(process.env.QC_WAIT_MS || 6000)
+const POLL_CARDS = "(() => { const CARD = '" + CARD + "'; let n = 0; for (const c of document.querySelectorAll(CARD)) { const r = c.getBoundingClientRect(); if (r.width > 10 && r.height > 10) n++ } const t = document.body.innerText || ''; return JSON.stringify({ n: n, empty: t.indexOf('暂无可选视频') >= 0 }) })()"
+// 等这个号的卡出来：出现卡就走；空状态文案 + 0 卡 → 判空；超时才回落老逻辑（不静默跳过）
+async function waitCards(maxMs) {
+  const t0 = Date.now()
+  let last = { n: 0, empty: false }
+  while (Date.now() - t0 < (maxMs || WAIT_MS)) {
+    let s = null
+    try { s = JSON.parse(await page.eval(POLL_CARDS, 15000)) } catch (e) { s = null }
+    if (s) {
+      last = s
+      if (s.n > 0) break
+      if (s.empty && Date.now() - t0 >= 1200) break
+    }
+    await sleep(150)
+  }
+  const ms = Date.now() - t0
+  if (last.n === 0) return { cards: [], empty: !!last.empty, ms: ms, slow: !last.empty }
+  await sleep(250)
+  const cards = await readCards()
+  await sleep(400)
+  const more = await readCards()
+  const seen = new Set(cards.map((c) => String(c.id)))
+  for (const c of more) if (!seen.has(String(c.id))) { seen.add(String(c.id)); cards.push(c) }
+  return { cards: cards, empty: false, ms: ms, slow: false }
+}
 const fmt = (ct) => new Date(ct * 1000 + 8 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' ')
 const nowSecF = () => Math.floor(Date.now() / 1000)
 const WIN = DAYS * 86400
@@ -448,8 +476,10 @@ async function scanPlan(plan) {
     const tk = await tabClick(n)
     if (tk !== 'ok') { logLine('TAB-FAIL ' + n + ' ' + tk); rec.tabFail = (rec.tabFail || 0) + 1; continue }
     await resetScroll()
-    await sleep(1500)
-    const cards = await readAllCards(prevSig)
+    const w = await waitCards(WAIT_MS)
+    let cards = w.cards
+    if (w.empty) logLine('ACCT-EMPTY ' + n + ' ' + w.ms + 'ms')
+    if (w.slow) { logLine('ACCT-SLOW ' + n + ' ' + w.ms + 'ms fallback'); cards = await readAllCards(prevSig) }
     prevSig = sigOf(cards)
     over('cards ' + n)
     const clsOf = (c) => clsOfCard(c)

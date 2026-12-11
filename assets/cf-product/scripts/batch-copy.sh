@@ -39,7 +39,8 @@ N=0; OKN=0
 
 fail() { echo "BATCH-FAIL $ID $1"; echo "$ID" > "$ST/failed.txt"; exit 3; }
 
-while IFS= read -r line || [ -n "$line" ]; do
+# 1.1.23（用户 2026-12-11 批准）：队列改用独立的 fd 3 读，避免循环内 node 子进程继承 stdin 把后续行吃掉（曾导致批量只跑 1 条就 BATCH-DONE 退出）
+while IFS= read -r line <&3 || [ -n "$line" ]; do
   line="$(printf "%s" "$line" | tr -d "\r")"
   case "$line" in ""|"#"*) continue ;; esac
   rest="$line"
@@ -114,7 +115,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   fi
   touch "$ST/$ID.done"
   OKN=$((OKN+1))
-done < "$QUEUE"
+done 3< "$QUEUE"
 
 echo "BATCH-DONE 处理=$N 成功=$OKN 状态目录=$ST"
 if [ -f "$ST/failed.txt" ]; then echo "BATCH-HAS-FAIL $(cat "$ST/failed.txt")"; exit 3; fi
