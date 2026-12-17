@@ -1,7 +1,7 @@
 // newmat.mjs —— 达人新发布素材补投
 // 用法:
-//   node newmat.mjs scan  <aavid> [--days=7] [--max=999] [--plan=<计划ID>] [--skip-file=<清单>]
-//   node newmat.mjs apply <aavid> [--days=7] [--max=999] [--plan=<计划ID>] [--force] [--skip-file=<清单>]
+//   node newmat.mjs scan  <aavid> [--days=30] [--max=999] [--plan=<计划ID>] [--acct=<号A,号B>] [--skip-file=<清单>] [--submit-at=195]
+//   node newmat.mjs apply <aavid> [--days=30] [--max=999] [--plan=<计划ID>] [--acct=<号A,号B>] [--force] [--skip-file=<清单>] [--submit-at=195]
 //   --acct=<抖音号名>：定点补，可多次或逗号分隔，只读勾这些号（2026-12-09 用户定）
 //   --skip-file：每行一个计划 ID，扫到就整条跳过（刚复制的计划不必读）
 // 勾选范围（用户 2026-12-09 调整）：未勾选 且（发布时间在近 N 天 ∪ 标题命中白名单），用来兜住复制计划时漏勾的素材。
@@ -9,19 +9,24 @@
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223'
 import fs from 'node:fs'
 import path from 'node:path'
-import { connect, listPages } from '../../live-control/scripts/cdp-lib.mjs'
-import { classify, loadRule } from './selrule.mjs'
+import { connect, listPages } from './cdpconn.mjs'
+import { classify, loadRule, RECENT_DAYS, FALLBACK_TOP, isCand, pickFallback } from './selrule.mjs'
 // 1.1.25：等卡统一走 matcards.mjs（复制/补素材/定点补同一实现）
 import { waitCards as matWait } from './matcards.mjs'
+import { ensureProductList } from './listtab.mjs'
 
+//   node newmat.mjs enum  <aavid>  只枚举列表在投计划写 align/plans-live-<ts>.json（不点素材，1.1.44）
 const argv = process.argv.slice(2)
 const mode = argv[0]
 const aavid = argv[1]
 const argOf = (k, d) => { const x = argv.find((a) => a.startsWith('--' + k + '=')); return x ? x.split('=')[1] : d }
-const DAYS = Number(argOf('days', '7'))
+// 1.1.35: 默认窗口 7 天 -> 30 天（用户 2026-12-15 定）
+const DAYS = Number(argOf('days', String(RECENT_DAYS)))
 const MAX = Number(argOf('max', '999'))
 const ONE = argOf('plan', '')
 const FORCE = argv.includes('--force')
+// 1.1.40：单次提交上限——平台「已选择 N/200」超 200 张点确定不生效，累计到该数就提交
+const SUBMIT_AT = Math.max(1, Number(argOf('submit-at', '195')) || 195)
 // 排除清单（2026-12-09 用户定）：刚复制、刚勾过素材的计划不必再读，整条跳过
 const SKIP_FILE = argOf('skip-file', '')
 const SKIP = new Set(SKIP_FILE && fs.existsSync(SKIP_FILE) ? fs.readFileSync(SKIP_FILE, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter((s) => /^\d{6,}$/.test(s)) : [])
@@ -64,10 +69,9 @@ async function openList() {
   await page.send('Page.navigate', { url: LIST_URL }, 25000)
   await sleep(1200)
   await waitJs("document.body.innerText.indexOf('计划视图') >= 0 || document.body.innerText.indexOf('商品自选') >= 0 || document.body.innerText.indexOf('全店托管') >= 0", 20000)
-  await clickExact('计划视图'); await sleep(1200)
-  await clickExact('商品自选')
-  const ok = await waitJs("!![...document.querySelectorAll('input')].find(x => /回车搜索|计划名称|计划ID|计划 ID/.test(x.placeholder || ''))", 20000)
-  logLine('LIST-READY ' + ok)
+  // 1.1.45：乘方所有操作都必须在「商品自选」里（用户 2026-12-16 定）——统一切 tab + 三重校验，失败截图抛错，不再静默 0 行
+  await ensureProductList(page, { log: logLine, sleep, shotPath: path.join(OUT, 'listtab-fail-' + Date.now() + '.png') })
+  logLine('LIST-READY 商品自选')
   await sleep(600)
 }
 
@@ -92,6 +96,9 @@ async function filterRunning() {
 }
 const ROWS = "(() => { const T = (s) => (s || '').replace(/[\\s\\u00a0]+/g, ' ').trim(); const out = []; for (const tr of document.querySelectorAll('tbody tr')) { const t = T(tr.innerText); if (t.indexOf('ID') < 0) continue; const m = t.match(/ID[:：]\\s*(\\d{10,})/); if (!m) continue; const raw = t.split(' ID')[0]; const name = raw.replace(/^[[【]\s*(?:扶持中|已暂停|投放中|已删除|审核中|删除中|待审核)\s*[\]】]\s*/, ''); out.push({ id: m[1], name: name.slice(0, 60), run: t.indexOf('投放中') >= 0 }) } return JSON.stringify(out) })()"
 async function pageRows() { try { return JSON.parse(await page.eval(ROWS, 20000)) } catch (e) { return [] } }
+// 1.1.53b：读分页条「共 N 条记录」，读到的条数 < N 说明翻页被挡（弹窗/遮罩），也算没成功
+const TOTAL_JS = "(() => { const t = (document.body.innerText || '').replace(/\\s+/g, ''); const m = t.match(/共(\\d+)条记录/); return m ? m[1] : '' })()"
+async function pageTotal() { try { const v = await page.eval(TOTAL_JS, 15000); return Number(v || 0) || 0 } catch (e) { return 0 } }
 async function enumerate() {
   const all = []; const seen = new Set()
   for (let w = 0; w < 25; w++) { const rr = await pageRows(); if (rr.length) break; await sleep(800) }
@@ -113,8 +120,8 @@ async function enumerate() {
   return all.slice(0, MAX)
 }
 
-const SEARCH_INPUT = "(() => { const i = [...document.querySelectorAll('input')].find(x => /回车搜索|计划名称|计划ID/.test(x.placeholder || '')); return i ? 'ok' : 'noinput' })()"
-const searchFill = (v) => "(() => { const i = [...document.querySelectorAll('input')].find(x => /回车搜索|计划名称|计划ID/.test(x.placeholder || '')); if (!i) return 'noinput'; const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set; i.focus(); set.call(i, ''); i.dispatchEvent(new Event('input', { bubbles: true })); set.call(i, " + JSON.stringify(v) + "); i.dispatchEvent(new Event('input', { bubbles: true })); return 'ok' })()"
+const SEARCH_INPUT = "(() => { const i = [...document.querySelectorAll('input')].find(x => (/回车搜索|计划名称|计划ID/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); return i ? 'ok' : 'noinput' })()"
+const searchFill = (v) => "(() => { const i = [...document.querySelectorAll('input')].find(x => (/回车搜索|计划名称|计划ID/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); if (!i) return 'noinput'; const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set; i.focus(); set.call(i, ''); i.dispatchEvent(new Event('input', { bubbles: true })); set.call(i, " + JSON.stringify(v) + "); i.dispatchEvent(new Event('input', { bubbles: true })); return 'ok' })()"
 const uniqRow = (p) => "(() => { const P = " + JSON.stringify(p) + "; const rs = [...document.querySelectorAll('tbody tr')].filter(r => { const t = r.innerText || ''; return /ID[:：]\\s*\\d{10,}/.test(t) && t.indexOf('每日预算') >= 0 && t.indexOf('素材ID') < 0 }); return rs.length === 1 && (rs[0].innerText || '').indexOf(P) >= 0 })()"
 async function ensureList() {
   if (await page.eval(SEARCH_INPUT, 15000) === 'ok') { logLine('LIST-OK reuse'); return true }
@@ -124,9 +131,8 @@ async function ensurePlanView() {
   const ROWSD = "(() => { const rs = [...document.querySelectorAll('tbody tr')].filter(r => (r.innerText||'').indexOf('每日预算') >= 0); return rs.length > 0 })()"
   for (let t = 0; t < 2; t++) {
     if (await page.eval(ROWSD, 15000)) return true
-    try { await clickExact('计划视图') } catch (e) {}
+    try { await ensureProductList(page, { log: logLine, sleep }) } catch (e) { logLine('LISTTAB ensurePlanView ' + String(e.message).slice(0, 80)) }
     await sleep(600)
-    try { await clickExact('商品自选') } catch (e) {}
     for (let i = 0; i < 8; i++) { await sleep(400); if (await page.eval(ROWSD, 15000)) return true }
   }
   return false
@@ -140,11 +146,11 @@ async function reloadList() {
   logLine('RELOAD fallback-openList')
   await openList()
 }
-const INPUT_VAL = "(() => { const i = [...document.querySelectorAll('input')].find(x => /输入计划名称|回车搜索/.test(x.placeholder || '')); return i ? i.value : 'noinput' })()"
-const INPUT_FOCUS = "(() => { const i = [...document.querySelectorAll('input')].find(x => /输入计划名称|回车搜索/.test(x.placeholder || '')); if (!i) return 'noinput'; i.focus(); return document.activeElement === i ? 'focused' : 'lost' })()"
+const INPUT_VAL = "(() => { const i = [...document.querySelectorAll('input')].find(x => (/输入计划名称|回车搜索/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); return i ? i.value : 'noinput' })()"
+const INPUT_FOCUS = "(() => { const i = [...document.querySelectorAll('input')].find(x => (/输入计划名称|回车搜索/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); if (!i) return 'noinput'; i.focus(); return document.activeElement === i ? 'focused' : 'lost' })()"
 async function typeSearch(planId) {
   for (let k = 0; k < 3; k++) {
-    const rect = await page.eval("(() => { const i = [...document.querySelectorAll('input')].find(x => /输入计划名称|回车搜索/.test(x.placeholder || '')); if (!i) return 'noinput'; const r = i.getBoundingClientRect(); return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }) })()", 15000)
+    const rect = await page.eval("(() => { const i = [...document.querySelectorAll('input')].find(x => (/输入计划名称|回车搜索/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); if (!i) return 'noinput'; const r = i.getBoundingClientRect(); return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }) })()", 15000)
     if (rect === "noinput") return "noinput"
     const p = JSON.parse(rect)
     const fo = await page.eval(INPUT_FOCUS, 15000)
@@ -169,6 +175,12 @@ async function typeSearch(planId) {
   return "badtype"
 }
 async function searchPlanId(planId) {
+  // 1.1.47：打字前先确认当前是计划列表页（不能在 create-ad 编辑页）——否则计划ID会被填进「计划名称」输入框
+  const href = await page.eval('location.href', 15000).catch(() => '')
+  if (/create-ad/.test(String(href)) || !/overall-prom/.test(String(href))) {
+    logLine('SEARCH-GUARD 不在列表页 ' + String(href).slice(0, 90) + ' → openList')
+    await openList()
+  }
   for (let att = 0; att < 2; att++) {
     if (att > 0) await reloadList()
     const r = await typeSearch(planId)
@@ -450,7 +462,7 @@ async function scanPlan(plan) {
   if (ACCT.size && !useNames.length) logLine("ACCT-MISS " + [...ACCT].join("|") + " 不在该计划的抖音号列表里")
   const rec = { planId: plan.id, planName: pname, accounts: [], cand: [], stale: 0, clicked: 0, failed: 0 }
   const lib = { planId: plan.id, planName: pname, aavid: aavid, syncedAt: new Date().toISOString(), source: 'material-popup', awemes: [] }
-  let selTab = null
+  let selTab = null, bestAdd = 0
   let prevSig = ''
   const selFix = []
   for (const n of useNames) {
@@ -467,12 +479,10 @@ async function scanPlan(plan) {
     const blkCnt = cards.filter((c) => c.sel !== 1 && clsOf(c) === "blk").length
     logLine("ACCT-READ " + n + " cards=" + cards.length + " recent10=" + cards.filter((c) => c.ct > 0 && nowS - c.ct <= 10 * 86400).length + " wl=" + cards.filter((c) => clsOf(c) === "wl").length + " blk=" + blkCnt)
     const recent = (c) => c.ct > 0 && nowS - c.ct <= WIN
-    let cand = cards.filter((c) => c.sel !== 1 && clsOf(c) !== "blk" && (recent(c) || clsOf(c) === "wl"))
+    let cand = cards.filter((c) => isCand(c, { nowS, win: WIN, cls: clsOf(c) }))
     let fbN = 0
     if (!cand.length && !cards.some((c) => c.sel === 1)) {
-      const ok = cards.filter((c) => clsOf(c) !== "blk")
-      ok.sort((a, b) => (Number(b.ct) || 0) - (Number(a.ct) || 0))
-      cand = ok.slice(0, 3)
+      cand = pickFallback(cards, { top: FALLBACK_TOP, clsOf })
       fbN = cand.length
       if (fbN) logLine("FALLBACK " + n + " picked=" + fbN)
     }
@@ -483,17 +493,26 @@ async function scanPlan(plan) {
     // 1.1.18 修复：1.1.16 行级替换误删了下面两行，导致素材库被写空
     lib.awemes.push({ name: n, cards: cards.map((c) => ({ vid: String(c.id), uid: String(c.uid || ''), title: String(c.title || ''), ct: Number(c.ct) || 0, sel: c.sel === 1 ? 1 : 0 })) })
     rec.stale += stale
+    // 1.1.40：本批累计点到 SUBMIT_AT(195) 张就停手，走原有提交流程（超 200 张平台不保存）
+    if (mode === 'apply' && cand.length) {
+      const room = SUBMIT_AT - rec.clicked
+      if (room <= 0) { logLine('BATCH-CAP ' + n + ' 已满 submit-at=' + SUBMIT_AT + ' clicked=' + rec.clicked); rec.capHit = 1; break }
+      if (cand.length > room) { logLine('BATCH-CAP ' + n + ' cand=' + cand.length + ' -> ' + room + ' (submit-at=' + SUBMIT_AT + ')'); cand = cand.slice(0, room); rec.capHit = 1 }
+    }
     if (cand.length) {
       for (const c of cand) rec.cand.push({ aweme: n, id: c.id, title: c.title, ct: c.ct })
       if (mode === 'apply') {
         await resetScroll()
+        const baseCnt = rec.selAfter || 0
         const r = await clickCandidates(cand)
         rec.clicked += r.clicked
         rec.failed += r.failed.length
         rec.selAfter = r.counter
         for (const c of cand) if (r.failed.indexOf(c.id) < 0) csv({ planId: plan.id, planName: pname, aweme: n, title: c.title, publishTime: fmt(c.ct) })
-        logLine('ACCT-SEL ' + n + ' clicked=' + r.clicked + ' counter=' + r.counter + ' failed=' + r.failed.length)
-        if (r.counter > 0 && !selTab) selTab = n
+        const addCnt = Math.max(0, (r.counter > 0 ? r.counter : 0) - (baseCnt > 0 ? baseCnt : 0))
+        logLine('ACCT-SEL ' + n + ' clicked=' + r.clicked + ' counter=' + r.counter + ' added=' + addCnt + ' failed=' + r.failed.length)
+        // 1.1.37：切到「本计划新增勾选最多」的抖音号标签，再点确定（原来取第一个勾上的号）
+        if (addCnt > bestAdd) { bestAdd = addCnt; selTab = n }
         selFix.push({ name: n, ids: cand.filter((c) => r.failed.indexOf(c.id) < 0).map((c) => String(c.id)) })
       }
     }
@@ -559,27 +578,98 @@ async function scanPlan(plan) {
 }
 
 async function main() {
-  if (mode !== 'scan' && mode !== 'apply') { logLine('用法: node newmat.mjs scan|apply <aavid> [--days=7] [--max=N] [--plan=ID]'); process.exit(2) }
+  if (mode !== 'scan' && mode !== 'apply' && mode !== 'enum') { logLine('用法: node newmat.mjs scan|apply <aavid> [--days=30] [--max=N] [--plan=ID]'); process.exit(2) }
   if (!aavid) { logLine('缺 aavid'); process.exit(2) }
-  logLine('START mode=' + mode + ' aavid=' + aavid + ' days=' + DAYS + ' max=' + MAX + (ONE ? ' plan=' + ONE : ''))
+  logLine('START mode=' + mode + ' aavid=' + aavid + ' days=' + DAYS + ' max=' + MAX + ' submitAt=' + SUBMIT_AT + (ONE ? ' plan=' + ONE : ''))
   const stateF = path.join(OUT, 'state-' + aavid + '.json')
   const done = (fs.existsSync(stateF) && !FORCE) ? JSON.parse(fs.readFileSync(stateF, 'utf8')) : { done: [] }
   if (!done.done) done.done = []
   let plans = []
   if (ONE) plans = [{ id: ONE, name: '(--plan 指定)' }]
-  else if (done.queue && done.queue.length && !FORCE) {
+  else if (done.queue && done.queue.length && !FORCE && mode !== 'enum') {  // 1.1.53b：enum 必须实时枚举，不许复用旧 queue
     plans = done.queue.map((x) => (typeof x === 'string' ? { id: x, name: '(--queue)' } : x))
     logLine('RESUME queue=' + plans.length + ' done=' + done.done.length)
   } else {
     await openList()
-    try { await filterRunning(); logLine('FILTER-ONCE ok') } catch (e) { logLine('FILTER-ONCE fail ' + String(e.message).slice(0, 60)) }
+    let filterOk = false
+    try { await filterRunning(); filterOk = true; logLine('FILTER-ONCE ok') } catch (e) { logLine('FILTER-ONCE fail ' + String(e.message).slice(0, 60)) }
     plans = await enumerate()
     plans = plans.filter((p) => p.run !== false)
-    logLine('PLANS-RUNNING ' + plans.length)
+    let total = await pageTotal()
+    logLine('PLANS-RUNNING ' + plans.length + ' total=' + total)
+    // 1.1.53（用户 2026-12-16 定：没成功就关标签重载重读；还不行用上次成功的数据库）
+    // 1.1.55（用户 2026-12-17 选 1-A：最多重读 1 次）
+    // 没成功 = 读到 0 条，或状态筛选没切到「投放中」（那种只读到第 1 页 10 条）
+    const badNow = () => plans.length === 0 || !filterOk || (total > 0 && plans.length < total)
+    if (mode === 'enum' && badNow()) {
+      for (let att = 1; att <= 1 && badNow(); att++) {
+        logLine('LIVE-ENUM-BAD 读到 ' + plans.length + '/total=' + total + ' filter=' + (filterOk ? 'ok' : 'fail') + '，第 ' + att + ' 次重载重读')
+        try { await page.shot('qc/enum-empty-' + Date.now() + '.png') } catch (e) {}
+        try { await page.eval('location.reload()', 8000) } catch (e) {}
+        await sleep(6000)
+        try { await openList() } catch (e) { logLine('ENUM-REOPEN-FAIL ' + String(e.message).slice(0, 60)) }
+        filterOk = false
+        try { await filterRunning(); filterOk = true } catch (e) {}
+        try { plans = (await enumerate()).filter((p) => p.run !== false) } catch (e) { plans = [] }
+        total = await pageTotal()
+        logLine('PLANS-RUNNING ' + plans.length + ' total=' + total + ' (retry ' + att + ')')
+      }
+    }
+    const enumOk = mode !== 'enum' || !badNow()
+    if (mode === 'enum' && !enumOk) {
+      // 重读 1 次还读不出：用上一次成功枚举的 plans-live（计划没那么频繁增删），不写新文件、不动 live 标记
+      try {
+        const dir = path.join(W, 'align')
+        const ls = fs.existsSync(dir) ? fs.readdirSync(dir).filter((x) => /^plans-live-.*\.json$/.test(x)).sort().reverse() : []
+        let used = ''
+        for (const x of ls) {
+          try {
+            const jj = JSON.parse(fs.readFileSync(path.join(dir, x), 'utf8'))
+            const rr = jj.rows || []
+            if (rr.length) { plans = rr.map((r) => ({ id: r.id, name: r.name || '', t: r.text || '' })); used = x; break }
+          } catch (e) {}
+        }
+        logLine(used ? 'LIVE-ENUM-FALLBACK 用上次成功的 ' + used + ' plans=' + plans.length : 'LIVE-ENUM-FALLBACK 无可用历史文件 plans=' + plans.length)
+        logLine('LIVE-SNAPSHOT ' + (used ? path.join(dir, used) : ''))
+      } catch (e) { logLine('LIVE-ENUM-FALLBACK-FAIL ' + String(e.message).slice(0, 60)) }
+    }
     done.queue = plans
     try { fs.writeFileSync(stateF, JSON.stringify(done, null, 1)) } catch (e) {}
+    if (enumOk) {
+    try {
+      const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+      const lf = path.join(W, 'align', 'plans-live-' + ts + '.json')
+      fs.mkdirSync(path.dirname(lf), { recursive: true })
+      fs.writeFileSync(lf, JSON.stringify({ aavid, ts: new Date().toISOString(), rows: plans.map((p) => ({ id: p.id, name: p.name, status: '投放中', text: p.t || '' })) }, null, 1))
+      logLine('LIVE-ENUM plans=' + plans.length + ' file=' + lf)
+      logLine('LIVE-SNAPSHOT ' + lf)
+      // 1.1.52：把计划级 live 标记写进素材库（判定只认 live=true；枚举是唯一可信来源）
+      try {
+        const matDir = path.join(W, 'align', 'matlib')
+        const ids = new Set(plans.map((p) => String(p.id)))
+        const tsIso = new Date().toISOString()
+        let nOn = 0, nOff = 0
+        if (fs.existsSync(matDir)) {
+          for (const f of fs.readdirSync(matDir)) {
+            if (!/^plan-.*\.json$/.test(f)) continue
+            const pf = path.join(matDir, f)
+            try {
+              const j = JSON.parse(fs.readFileSync(pf, 'utf8'))
+              const pid = String(j.planId || f.replace(/^plan-/, '').replace(/\.json$/, ''))
+              j.live = ids.has(pid)
+              j.liveCheckedAt = tsIso
+              fs.writeFileSync(pf, JSON.stringify(j, null, 1))
+              if (j.live) nOn++; else nOff++
+            } catch (e) {}
+          }
+        }
+        logLine('LIVE-FLAGS live=' + nOn + ' off=' + nOff)
+      } catch (e) { logLine('LIVE-FLAGS-FAIL ' + String(e.message).slice(0, 60)) }
+    } catch (e) { logLine('LIVE-ENUM-FAIL ' + String(e.message).slice(0, 80)) }
+    }
   }
   logLine('PLANS ' + plans.length)
+  if (mode === 'enum') { logLine('ENUM-DONE plans=' + plans.length); process.exit(0) }
   if (plans.length && !(await ensureList())) throw new Error('列表页不可用')
   let ok = 0; const errs = []
   for (const p of plans) {
@@ -590,6 +680,7 @@ async function main() {
       ok++
       if (mode === 'apply') { done.done.push(p.id); fs.writeFileSync(stateF, JSON.stringify(done, null, 1)) }
       logLine('PLAN ' + p.id + ' accounts=' + r.accounts.length + ' cand=' + r.cand.length + ' clicked=' + r.clicked + ' failed=' + r.failed + ' stale=' + r.stale + ' wl=' + r.cand.filter(isWL).length + ' blk=' + (r.blk || 0) + ' fb=' + (r.fb || 0) + ' ' + (r.ms / 1000).toFixed(1) + 's ' + JSON.stringify(r.accounts.map((a) => a.name + ':' + a.cand)))
+      if (r.capHit) logLine('BATCH-REMAIN ' + p.id + ' 本批已到 submit-at=' + SUBMIT_AT + '，如需继续再跑一遍')
     } catch (e) {
       const msg = String(e.message).slice(0, 160)
       errs.push({ id: p.id, err: msg })

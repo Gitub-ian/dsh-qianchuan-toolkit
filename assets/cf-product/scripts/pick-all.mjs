@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url'
 //   4) 某号 0 卡片 → 直接按空号跳过，继续下一个号（2026-12-03 用户要求：不再点「过滤不良素材」刷新）
 //   5) 全部号点完，一次性点「确定」提交；不再二次进弹窗、不再翻抽屉核对
 import fs from 'node:fs'
-import { classify } from './selrule.mjs'
+import { classify, FALLBACK_TOP } from './selrule.mjs'
 // 1.1.25：读卡统一走 matcards.mjs（与 newmat/定点补同一实现）
 import { waitCards as matWait, collectCards as matCollect } from './matcards.mjs'
 
@@ -363,7 +363,7 @@ async function selectByWhitelist(c, WL, maxMs, DRY) {
   if (!winners.length && !cards.some((cd) => cd.sel === 1)) {
     const ok = cards.filter((cd) => clsOf(cd) !== "blk")
     ok.sort((a, b) => (Number(b.ct) || 0) - (Number(a.ct) || 0))
-    for (const cd of ok.slice(0, 3)) winners.push({ ...cd, why: "fallback" })
+    for (const cd of ok.slice(0, FALLBACK_TOP)) winners.push({ ...cd, why: "fallback" })
     fallback = winners.length
     if (fallback) console.log("FALLBACK picked=" + fallback)
   }

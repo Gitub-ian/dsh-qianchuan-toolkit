@@ -1,5 +1,233 @@
 # 更新日志
 
+## 1.1.61
+
+- `flow.sh`：清掉启动时那行「syntax error near unexpected token `(`」——内联后台心跳子 shell 在 MSYS 下会被 `bash -c` 重新解析并把函数定义塞进错误信息。改为**阶段心跳**：不再起后台进程，每过 `QC_HEARTBEAT_SEC`（默认 300 秒）在阶段/每组前后补一条 `HEARTBEAT` 行；外部仍可用 `scripts/heartbeat.sh <日志> [间隔秒]` 盯日志。
+  - 验证：不存在的表 + `QC_LIVE` 走完整启动路径，`syntax error` 行数 = 0（1.1.60 版本同样路径必现 1 行）；脚本 0 秒返回，不残留子进程。
+- 手册：0.9 差异表心跳行补「1.1.61 起 flow 内部改阶段心跳（无后台子 shell）」。
+
+## 1.1.60
+
+- `flow.sh`：补素材组「返回 0 但没勾完」也重试——`rc=0` 且 `cand>0 && clicked<cand` 时打 `MAT-PARTIAL`，解析该组 `ACCT-SEL <号> … failed=N`，只对 `failed>0` 的号跑一次 `newmat apply --plan=… --acct=<号> --force`（`MAT-PARTIAL-OK` / `MAT-PARTIAL-FAIL`）；`failed=0` 的号按成功记；`FLOW-DONE` 增「部分重试失败=N」。（用户 2026-12-17「可以」：晚晚星河组 `cand=4 clicked=1` 但 rc=0，E1 逐号重试没触发）
+- 手册：0.9 差异表加「部分失败重试」行、6.5 加 1.1.60 段、13 章原因码加 `MAT-PARTIAL*`。
+- 验证：`bash -n` 通过；用真实日志 `qc/apply/mat-1884641262890456.log` 验解析 → 只提取 `晚晚星河 failed=3`；无 failed 行日志 → 0 个待重试号。
+
+## 1.1.59（2026-12-17）
+
+E5 落地：flow 收尾自动索引（用户 m24821「继续」）。
+
+- `flow.sh` 收尾在 `back` 之后：收集**本轮真正补上的计划**（ADD 成功 / MAT 该组有成功记录）→ `matlib-xlsx.mjs --only=<ID,ID>` 出 `align/素材库表单-<日期>-增量-HHmmss.xlsx` → `db.mjs build` 重建 `db.json`；日志 `INDEX 本轮计划=… 增量表=…`、`DB 重建完成`。
+- 本轮零成功 → `INDEX 本轮没有真正补上的计划，跳过增量表与 db 重建`（不出空表）；`--no-index` / `QC_NO_INDEX=1` 跳过整个收尾索引（日志 `INDEX 已跳过`）。
+- 原先「跑完手动再导全量素材库表」的负担去掉；全量表仍可随时手动跑。
+- 文档：手册 6.5（1.1.59 收尾索引 + 用法/环境）、11.3（收尾自动做增量）、12 命令表、0.9 差异表；命令表重生成。
+
+## 1.1.58（2026-12-17）
+
+按 1.1.57 收尾时的待办继续：E5 素材库表增量导出 + F11 CDP 连接统一重试（用户 m24751「继续」）。
+
+- **F11 CDP 统一重试**：新增 `scripts/cdpconn.mjs`，包住 `connect/listPages`——失败自动重试 1 次（`QC_CDP_TRIES` 可配，默认总 2 次），每次打 `CDP-RETRY <label> 第i/N次失败：<原因>`，仍失败抛最后一次错误；`newmat/copy/snapshot/capture/edit-plan` 五处改为从它 import，**不改 `assets/live-control/scripts/cdp-lib.mjs`**（那边另有会话在改）。顺带修 `edit-plan.mjs` 用绝对 `file:///…` 路径 import 的写法（换机器就炸），改为相对路径。
+- **E5 素材库表增量导出**：`matlib-xlsx.mjs` 新增 `--only=<计划ID,ID>` 与 `--since=<epoch秒|ISO>`（`syncedAt` 兼容 ISO 字符串/秒/毫秒）；带过滤时默认输出 `align/素材库表单-<日期>-增量-HHmmss.xlsx`，**不覆盖当日全量「素材库表单」**；非法 `--since` 打 `ERR-BAD-SINCE` exit 2。
+- **文档**：手册 0.9 差异表加 1.1.58 两行、11.3 收尾给增量命令、12.3/12.5 命令表、13 章原因码、附录 A；命令表重生成。
+
+## 1.1.57（2026-12-17）
+
+用户 m24641「继续」：按 1.1.56 收尾时列的待办继续做（E2/E6+F9/F12/F13；E5 素材库增量导出与 F11 CDP 重连留后）。
+
+- **E2 `--only` 预过滤**：`align-add.mjs report --only=2,3` 只解析选中行的短链，未选中行不抓链、不判号，回传保留原表内容（标记 `only-skip`）；大表补做部分行时省掉整表抓链。
+- **E6 回传复核**：`back` 读素材库 `sel`，原判「已添加」但该 vid 的 `sel` 不是 1 → 改「待核」并在说明里写「回传校验：素材库 sel=无记录/0」，日志 `VERIFY-ok` / `VERIFY-待核=N`。
+- **F9 断点自愈 + verify**：新增 `align-add.mjs verify --plan= --acct= --json=`（该组所有 vid `sel=1` 才 exit 0）；`flow.sh` 命中 `.done` 先 verify，核不过删 done 重跑并打 `DONE-STALE`，`FLOW-DONE` 增 `自愈=`。
+- **F12 重开标签脚本进插件**：新增 `scripts/reopen-tab.cjs <aavid>`（关掉千川页 → 重开列表页 → 等 9 秒打 TABS）；`flow.sh` 优先用它，`QC_REOPEN` 可覆盖，找不到才回退 `qc/dev/reopen-tab.cjs`。
+- **F13 确认单有效期可配**：`copy.mjs` 读 `QC_CONFIRM_TTL`（分钟，默认 5），`receipt-stale` 文案随实际值。
+- **xlsx 写入安全**：新增 `writeXlsxSafe`，判定/回传写盘遇到 `EBUSY/EPERM`（文件被 Excel 打开）改存 `-r2.xlsx` 并打 `XLSX-BUSY`，不再整轮失败。
+- **文档**：`00-乘方操作手册.md` 补 1.1.57 段（0.9 差异表、6.5 护栏、9.3/9.4 自愈、11.1 日志、12.4 verify、12.5 重开、13 章原因码、附录 A）；命令表重生成。
+
+## 1.1.56（2026-12-17）
+
+用户批准「高效与容错优化」（m24557 边界：**没读到**可重开重读 1 次，**读到之后**整轮不再读列表；m24561 失败号自动重跑 1 次；m24564 flow 总超时 60 分钟、「在投来源」可加；「审批执行」）。
+
+- **F1 回写校验**：`flow.sh` 原来忽略 `align-add.mjs record` 退出码，record 失败仍写 `.done` 并计成功（假完成，断点会跳过）→ 改为 `ACCT_OK=1 && rcR==0` 才算成功，否则 `RECORD-FAIL` 计入 `回写失败=`。
+- **F2 环境预检**：flow 开跑先 `curl /json/version` 验 9223，失败 `ENV-DOWN` exit 3；日志 `ENV-OK port=… pages=… qianchuan=…`。
+- **F3/F4 熔断**：前 2 组成功=0 → `FUSE-EARLY` exit 4；连续 2 组同一错误码 → `FUSE-SAME` exit 5；`FUSE-ZERO` 保留。
+- **F5 台账**：`qc/apply/ledger-<日期>.tsv`，每组一行（状态/cand/clicked/sel/耗时/record失败）。
+- **F6 在投来源**：判定 JSON 与回传表统计页增「在投来源」「在投快照」。
+- **F7 总超时**：`QC_FLOW_MAX_MIN` 默认 60，超时 `FUSE-TIMEOUT` exit 6。
+- **F8 `--aavid` 必填**：去掉硬编码 `1860422794525708`，缺参 usage + exit 2。
+- **E1 失败号只重试该号 1 次**：整组素材失败时按 `--acct=<号>` 逐号重试，不重做整组。
+- **E3 内置心跳**：flow 后台每 5 分钟写 `HEARTBEAT … phase= log=` 到 flow 日志，退出时 `trap` 清理。
+- **L1 在投只读一次**：`newmat enum` 打 `LIVE-SNAPSHOT <file>`；flow 抓该文件传给 `align-add queue --live=`，本轮不再读列表；`QC_LIVE` 可显式指定。
+- **文档**：`00-乘方操作手册.md` 同步 1.1.56（0.9 差异表、1.8 闸门、4.2 只读一次、6.5 护栏、9.3/11.1 台账、第 13 章原因码、附录 A）；命令表重生成。
+
+## 1.1.55（2026-12-17）
+
+用户批准 4 条手册-代码差异修复（m24418「2.批准」），并把《乘方操作手册》装进技能包：
+
+- **枚举失败 1-A**：`newmat.mjs` enum 坏数据重读循环 2 次 → **1 次**（关标签重开 → 重读 1 次 → 仍不行用最新 `plans-live`）。
+- **加号失败 2-A**：`flow.sh` ADD 段落改 3 次尝试——第 1 次失败原样重试；第 2 次失败打 `ADD-TAB_BROKEN` → `qc/dev/reopen-tab.cjs <aavid>` 重开标签 → 只重试该条；仍失败 `ADD-FAIL 需人工` 计数，不再静默。
+- **产物带时间戳 3-B**：`flow.sh` 回传表、`align-add.mjs` 判定 xlsx/json 与 `back` 回传默认名全部带 `YYYYMMDD-HHmmss`，永不覆盖（素材库表单与 db.json 是可重建索引，同日覆盖为最新）。
+- **硬护栏**：新增 `scripts/heartbeat.sh <日志> [间隔秒]`（超时打 `HEARTBEAT-STALE`）；`flow.sh` 末尾零成功熔断（`成功=0 且失败≥2` → `FUSE-ZERO` + `exit 4`）；`FLOW-DONE` 增加 `加号失败=`；新增 `scripts/cmdtable.mjs` 自动生成 `references/命令表-自动生成.md`；看门狗统一由 `QC_WATCHDOG` 覆盖。
+- **文档**：新增 `references/00-乘方操作手册.md`（13 章 + 附录 A–D，铁律/闸门/决策树/故障速查/命令表/原因码）；`SKILL.md` 顶部加「先读手册」指针，冲突以手册为准。
+- **修正**：`align-add-apply.sh` 的 `--days` 默认 7 → **30**，与 `selrule.RECENT_DAYS=30` 对齐（原来定点补素材只补近 7 天，与在投补素材口径不一致）。
+
+## 1.1.54（2026-12-16）
+
+- 加抖音号目标计划规则按用户 2026-12-16 原话（m20664）落进脚本（`align-add.mjs` judge）：商品×负责人在投计划**只有 1 条 → 直接加**；**多条 → 取计划名含「新达人」的那 1 条加**；没有、或多条都含「新达人」（无法唯一确定）→ 留人工并在回传表列出候选。
+## 1.1.53（2026-12-16）
+- 修「状态筛选没切到投放中时，枚举只读到第 1 页 10 条就当真在投集合」（18:36 事故：FILTER-ONCE fail → ROWS first=10 → LIVE-ENUM plans=10 → live=10，7 行误判商品不符、15 行误判需加号）：
+  - newmat.mjs enum：把「状态筛选成功」纳入枚举有效条件（filterOk）；读到 0 条或 filter=fail 都算没成功 → 重载列表重读，最多 2 次。
+  - 2 次仍没成功 → 不再退出，改用上一次成功枚举的 align/plans-live-*.json（rows 非空的最新一份）当在投集合，日志 LIVE-ENUM-FALLBACK 用上次成功的 <file> plans=N；不写新文件、不动 live 标记。
+  - flow.sh：枚举未成功时继续跑（不再 exit 4）。
+- 1.1.53b（同轮补充，用户批准）：枚举增加「共 N 条记录」核对——读到的条数 < 总数也算没成功（实测 2026-12-16 19:06 列表页弹出 P9「投放权限已失效」遮罩挡住分页，只读到 10/37 条）。
+- 1.1.53b：`newmat enum` 不再复用 state 里的旧 queue（必须实时枚举；否则上一轮只读到 10 条会被当队列直接 RESUME，第二次跑仍是 10）。
+- 登记 P9 弹窗（列表页「以下投放权限已失效…」），处理方式＝真实鼠标点「我知道了」。
+## 1.1.52（2026-12-16）
+- 修「枚举读到 0 条仍当成功、拿素材库已停投计划顶替」（2026-12-16 18:07 事故，flow-1216k.log：LIVE-ENUM plans=0 + live=0，随后把素材补进已停投的 1884435205475588 / 1884248805251124）：
+  - newmat.mjs enum 模式：读到 0 条先截图 qc/enum-empty-*.png 并重载列表重读，最多 2 次；仍 0 条则截图 qc/enum-fail.png + LIVE-ENUM-FAIL + 退出码 9，不写 plans-live 文件、不动 live 标记。
+  - 枚举成功后把计划级在投标记写进素材库：align/matlib/plan-<id>.json 加 live: true/false + liveCheckedAt，日志 LIVE-FLAGS live=N off=M。
+  - flow.sh：枚举失败（非 0 退出码）直接 ERR 枚举在投计划失败… + exit 4 中止，不再回落 syncedAt 批次。
+  - align-add.mjs：loadLive 只认 rows 非空的最新文件；在投集合为空 → ERR 在投集合为空… + exit 4；商品×抖音号、商品×负责人两处候选一律硬过滤 live.live.has(id)（原来 live.size===0 时等于不过滤）。
+  - copy.mjs：删除旧计划写 live=false（live-off），新建计划写 live=true（live-on）。
+## 1.1.51（2026-12-16）
+- 修「保存明明生效但 edit-plan 退出码 1、flow 记 ADD 失败」（2026-12-16 18:05 实测 plan 1884338748117092）：点「保存」后页面立刻跳转，`wait(page, onList, …)` 里的 Runtime.evaluate 抛 `Inspected target navigated or closed`，异常冒到 main 打成 `ERR save-click` + rc=1（1.1.49 只兜了 clickAt 自己抛异常的分支）。新增 `navSafe(pr)`：只有「页面已跳转/目标关闭」类异常视为成功，其余照旧失败；savePlan 里 3 处 `wait(onList)` 全部改用它。
+
+## 1.1.50（2026-12-16）
+- flow.sh 补素材按计划归组（用户 2026-12-16：「补素材也是一个计划下加号的抖音号一次补完，不要一个一个补」）：`declare -A MAT_GROUP` 把同计划待补的号拼成一次 `newmat.mjs apply <aavid> --days=30 --plan=<plan> --acct=A,B --force`（一个素材弹窗、勾完一次提交），跑完再按号逐个 `align-add.mjs record` 回写状态与 done 断点，日志改 `=== MAT 组 [n] plan=… 号=N 个: …`。
+
+## 1.1.49（2026-12-16）
+- 修「加号已保存成功但 flow 记 ADD 失败」（用户 2026-12-16 17:50 现场）：点页底「保存」时页面立刻跳转，CDP 抛 `Inspected target navigated or closed`，该分支返回 ok=true(nav) 却没打 `save-done`，flow 按日志判定即判失败。现在 navErr 分支先 `mark('save-done', ... ok=true(nav))` 再重连列表，flow 与回传表按真实结果计数。实测同组 19→22 个号、`ACCT-FILTER want=栗汁儿 found=1/22`，服务端已含新号。
+
+## 1.1.48（2026-12-16）
+- 修「页底保存按钮 8 轮 0 命中、加号没保存却报 ADD ok」（用户 2026-12-16 指出现场）：
+  - edit-plan.mjs 里 SCROLL_JS 常量从来没定义（2026-12-14 改动引用漏实现），scrollToBottom() 每次抛 ReferenceError 被吞 → 页面根本没滚动。补上实现（scrollingElement + window + 所有 overflow-y 容器），滚到位置不再变化（最多 6 轮）；仍找不到保存则全页找 + scrollIntoView 再取坐标，最后才截图 qc/save-nobtn.png 报错。
+  - flow.sh 加号判定改严：只有本组 edit-plan 退出码 0 且日志出现 save-done ... ok=true 才算 ADD ok；只有抽屉计数变化（acct-applied）一律算失败。
+  - flow.sh 抖音号按计划归组：同一计划下待加号的号拼成 --names=A,B,C 一次勾完一次保存（日志 ADD 组 plan=.. 号=N 个），补素材仍按号逐个跑。
+
+## 1.1.47（2026-12-16）
+- 修「加号保存后未等页面跳转就搜索计划ID，ID 被填进编辑页计划名称输入框」（用户 2026-12-16 实测指出）：
+  - edit-plan.mjs savePlan() 判据去掉 toast 文案（保存成功/创建成功 未跳转时也可能命中），只认 location.href 回到 overall-prom 且不在 create-ad；30s 未回列表再等 15s，仍未回 → 截图 qc/save-notback.png 并抛错中止。
+  - newmat.mjs searchPlanId() 打字前先看 URL：在 create-ad 或不在 overall-prom 就先 openList() 回列表；搜索框匹配加排除条件（1-50/计划名称，），不会再把计划ID打进编辑页计划名称框。
+
+## 1.1.46（2026-12-16）
+
+- 定点补素材「需加号」按 商品×负责人 自动定位加号目标（用户 2026-12-16 定）：
+  - 该商品×负责人在投计划**只有 1 条** → 直接判「待补」并写目标计划，flow 先加号再补素材，一条命令跑完；
+  - 在投计划**多条**（含含「新达人」的多条）→ 不加号，留人工，回传表备注里列出全部候选计划 ID+名称；
+  - 在投计划**0 条** → 保持人工。
+- 负责人取对齐表「负责人」列，与计划名里的负责人按去符号后「包含」匹配（当前负责人只有 橙子 / Sissy / Daisy）。
+
+## 1.1.45（2026-12-16）
+
+- 乘方所有列表操作统一先确认在「商品自选」（用户 2026-12-16 16:29：「乘方所有的操作，都是在【商品自选】里」「要就改全部一起改了；要确保有效」）：平台 navigate 到 overall-prom 后会停在上次的视图（实测停在「全店托管」），那里没有计划搜索框、没有「请筛选计划状态」，脚本读到 0 行还当成功——12-16 16:15 实测 ROWS first=0 / LIVE-ENUM plans=0 就是这么来的。
+- 新增 assets/cf-product/scripts/listtab.mjs：ensureProductList(page, opts) —— 已在商品自选直接返回；否则点「计划视图」→「商品自选」，依次用 JS 点击、真实鼠标点击、重载页面 3 轮，每轮校验「计划搜索框 + 计划表格/状态筛选」（needStatus 可关），全失败截图留证并抛 列表不在「商品自选」，不再静默返回 0 行。
+- 接入 5 处列表入口：newmat.mjs（openList / ensurePlanView）、snapshot.mjs（openList）、edit-plan.mjs（openList 包一层 openListRaw）、copy.mjs（ensurePlanList 先走守卫、老逻辑留作兜底）、capture.mjs（navigate 后先守卫一次）。
+## 1.1.44（2026-12-16）
+
+- **在投集合改由「实时枚举列表」决定，不再用 syncedAt 批次猜**（用户 2026-12-16 16:10「投放中的计划总共有多少条？你这个都不对」「补素材又不改变计划状态」）：实测此刻在投 37 条（列表 4 页全为投放中），而 syncedAt 批次推出 31/33/35，全不是真实值。原因：素材库只记录被扫过的计划，单条重试补素材会重刷同一计划的 syncedAt，把批次切碎；计划状态与补素材无关。
+- 新增 `node newmat.mjs enum <aavid>`：只枚举列表（不点素材），写 `align/plans-live-<ts>.json`（`{aavid, ts, rows:[{id,name,status,text}]}`），日志 `LIVE-ENUM plans=N file=...`；`newmat apply/scan` 枚举列表时也顺手写这份文件。
+- `flow.sh` 开头先跑一次 `enum`，失败才回落到 syncedAt 批次（打 `ENUM fail`）。
+- `align-add.mjs`：存在 `align/plans-live-*.json` 时直接用它当在投集合（`src=plans-live(...)`），syncedAt 批次只作兜底。
+
+## 1.1.43（2026-12-16）
+
+- `align-add.mjs` 在投批次不再只看「最大批次」：把 `syncedAt` 晚于该批次末端的计划并进来（`+later=N`），避免个别计划被单条重试重刷后把真实在投计划挤出集合。
+
+## 1.1.42（2026-12-16）
+
+- **定点补素材的在投集合改取「最新一次全量扫描」，不再比计划数**（用户 2026-12-16 15:55 指出又在搜已删计划）：1.1.34 取「计划数最多的批次」，12-15 那批 35 条 > 12-16 中午全量 31 条，于是 16 条需加号行又指向了昨天已被复制流程删掉的老计划。现在先丢掉 `ids.length < maxN*0.6` 的小批次（单条 apply/retry 只写 1–6 条，不代表在投集合），再取 `to` 最新的一批；`--sweep-min-ratio=0.6` 可调。
+- 实测：`src=matlib-sweep(31 plans 2026-12-16T03:26:47Z..2026-12-16T04:51:00Z)`（原来是 35 plans 12-15）。
+
+## 1.1.41（2026-12-16）
+
+- `flow.sh` / `batch-copy.sh` 启动时**自动定位 node**（用户 2026-12-16 选 A）：优先 `QC_NODE`，否则依次找 `~/.dsh/dsh-runtimes/*/dependencies/node/bin/node.exe`、`/c/Users/*/.dsh/dsh-runtimes/...`、`Program Files/nodejs`，最后 `command -v node`；都找不到才报错并提示设置 `QC_NODE`。根因：本机未安装系统 node（PATH 里没有），旧写法裸 `node` 直接 `command not found` 让脚本 1 秒退出（2026-12-15 `batch-copy.sh` 第 61 行、2026-12-16 `flow.sh` 第 32 行各踩一次）。
+
+## 未发布（下一版）
+
+- **素材数据巡航**（`material-watch.mjs` + `expr/material-scan.js`）：每 :10 / :40 只读打开计划「详情 → 素材 → 视频」，按整体消耗倒序读当天累计，投放中且「消耗 > 100 且 1小时净成交ROI < 1.5」或「消耗 > 80 且 ROI = 0」判低效，汇总推一条通知带截图（视口拉宽到 3200×1000 整屏，10 行全列）；0 命中不推、不做事重去重。接入守夜与看门狗（`material.pid` + `material-heartbeat.json`），暂停不复活不通知。
+- **整点播报不补发停机小时**：`flushDueDigests()` 用 `run-state.json` 的 `startedAt` 判断，停机期间 0 轮的小时只记日志、不推送（用户 2026-12-16 定）；应跑却没轮次的小时照旧播报。
+- **:05 回读上一小时**：节点加 `:05`，用上一小时的定稿数据判定（整点后回冲会改判）；该小时已控过则不重复控，整段停机则跳过，无数据静默。`expr/hourly-data.js` 的 StartTime 前移到 26 小时前那天的 00:00，保证 00:05 能回读昨天 23 时。
+
+## 1.1.40（2026-12-16）
+
+- 补素材单次提交上限 **195 张**（`--submit-at=195` 可临时覆盖）：平台素材抽屉「已选择 N/200」超 200 张时点「确定」不保存，现累计点到 195 张即停止点选，走原有提交流程（切到本次新增勾选最多的抖音号 → 点「确定」）；一批提交后若还有候选，下次再跑该计划即可（用户 2026-12-16 定，只改 `newmat.mjs`）。
+
+## 1.1.38（2026-12-15）
+
+- `batch-copy.sh` 队列支持第 4 列口径：`计划ID [后缀] [ROI] [1h]`，写 `1h` 时把 `params.metric=1h`（随后按 1 小时净成交创建）；不写则沿用原计划口径（用户 2026-12-15 批准）。
+## 1.1.37（2026-12-15）
+- 补素材点「确定」前，切到**本计划新增勾选最多**的抖音号标签再提交（原实现取「第一个勾上的号」，勾选少的号在前时提交状态易异常）；`ACCT-SEL` 日志新增 `added=N`（该号本轮新增勾选数）。
+
+## 1.1.36（2026-12-15）
+
+素材勾选规则三条链路统一（用户 2026-12-15 定「只要涉及素材勾选，统一规则和脚本」）：
+
+- 唯一出口 `selrule.mjs`：新增 `RECENT_DAYS = 30`（时间窗口）、`FALLBACK_TOP = 3`（兜底条数）、`isCand()`（候选判定）、`pickFallback()`（兜底选卡）；`SELRULE_VER` 升 2。
+- 判定公式：**未勾选 且 非黑名单 且（标题命中白名单 或 发布时间在近 30 天）**；`--days=N` 只作临时覆盖。
+- `newmat.mjs`（在投补素材 / 定点补素材）、`pick-all.mjs`（复制链路）、`copy.mjs`、`align-add.mjs` 全部改读上面的常量与函数，删掉各自的 `7` / `3` 默认值。
+- `whitelist.mjs`：白名单 JSON **不再写 `rule.recentDays`** —— 白名单只存素材质量（ROI>1.5 优质 / 高消耗低 ROI 劣质），时间窗口是独立一条规则；旧文件里的该字段被忽略。
+## 1.1.35（2026-12-15）
+
+补素材默认时间窗口 7 天 → 30 天（用户 2026-12-15 定）：
+
+- `newmat.mjs` 的 `DAYS` 默认值改为 30（`--days=N` 可覆盖），`flow.sh` 调用同步 `--days=30`，SKILL.md 说明同步；判定规则不变——只勾「未勾选 且（发布时间在近 30 天 ∪ 标题命中白名单）」，黑名单照旧排除。
+- 依据实测：89 条在投计划 8,459 张卡里已勾 3,368 张（39.8%），未勾 5,091 张中 91% 是 8 天以上老素材；放宽到 30 天可覆盖 2,465 张（勾选率约 69%），30 天以上仍只勾白名单。
+- 复制计划（copy.mjs 白名单 `recentDays`）不变，仍按白名单文件里的 7 天。
+## 1.1.34（2026-12-15）
+
+定点补素材「在投计划」判定改口径（用户 2026-12-15 定「只认最近一次全量扫描的集合」）：
+
+- 旧规则 = 素材库 syncedAt 在 24 小时内即算在投；实测把 12-14 扫过、12-15 已删除的计划也判成在投，flow 反复去搜已删计划 ID（12-15 那张 59 行对齐表判出的 11 组里 8 组是这种），空跑且看着像「素材库没更新」。
+- 新规则 = 按 syncedAt 排序，相邻间隔 > 120 分钟切成批次，取计划数最多的那一批（并列取更新的一批）作为在投集合；日志 CONTEXT src 变成 `matlib-sweep(N plans from..to, gap<=120m)`，多计划小批量补素材不会把集合打散。
+- 新增 `--sweep-gap-min=` 覆盖批次间隔（默认 120 分钟）。跑前先跑一次全量 `newmat.mjs apply`（它会给每条在投计划写 syncedAt），再跑 report/flow，集合才准。
+## 1.1.33（2026-12-14）
+
+编辑计划「加抖音号 + 保存」链路修三处真因（用户批准）：
+
+- P7 气泡在 shadow DOM 里：旧 dismissKnown 只查 div/span/button 且要求按钮在视口内，火萤气泡在 firefly-react-content 的 shadowRoot（shepherd-element, z=9999）且按钮常被滚到视口外 -> 0 命中、静默跳过。改为递归 el.shadowRoot 找叶子文本「我知道了/跳过」，先 scrollIntoView({block:center}) 再真实鼠标点，最多 3 轮并复核消失（日志 p7-probe-N / p7-dismiss clicked=N）。
+- 滚动容器是 HTML 不是 window：window.scrollTo(0, document.body.scrollHeight) 与 window.scrollY+innerHeight>=scrollHeight 判断对本页无效（HTML.scrollTop 实测 1200 而 window.scrollY 不动），保存按钮「找不到」。新增 scrollToBottom()：设 document.scrollingElement.scrollTop，并对所有 scrollHeight>clientHeight+40 && clientHeight>200 的容器滚到底（日志 scroll-bottom）。
+- 保存按钮渲染有延迟：抽屉刚关时页底按钮还没进 DOM，一次性取 rect 会拿到空数组。改为最多 8 轮轮询（save-wait-k no-button），只在视口内取候选，失败截图 qc/save-nobtn.png 并打 save-nobtn-text。新增子命令 save（只保存当前编辑页，不重复加号）。
+- P5 气泡吞口径点击：copy.mjs 切口径前先 Input.dispatchMouseEvent 把鼠标移到空白处 (30,740) 再点「24小时净成交金额」，修 metric24 fail（实测 metric24 ok(clicked)）。
+## 1.1.32（2026-12-11）
+
+- **新增 `scripts/flow.sh`：一条命令跑完「对齐表 → 加抖音号 → 定点补素材 → 回传表」**。`bash scripts/flow.sh "<对齐表.xlsx>" [--only=行号] [--limit=N] [--pair=计划ID:抖音号] [--force]`：`align-add.mjs queue` 出清单 → 逐组用 `acct-in-plan.mjs` 判号是否已在计划（已在就跳过加号）→ 不在则 `edit-plan.mjs` 加号并保存 → `newmat.mjs apply --plan --acct` 定向补素材 → `align-add.mjs record` 写状态 → 断点 `qc/apply/done/<计划>__<号>.done`（`--force` 忽略）→ 末尾 `back` 出回传表。全程一个标签页跑到底（`QC_NOCLOSE=1`），日志 `qc/apply/flow-*.log`。实测 26 行对齐表 8 组全成：已添加 21、素材未就绪 5，0 失败。
+- **新增 `scripts/edit-plan.mjs`：编辑计划加抖音号并保存**。`node scripts/edit-plan.mjs run <aavid> <计划ID> --names="号1,号2" [--dry]`：抽屉计数按「实时增量」判定（每点一个号读一次 `当前商品已选: N/30`，不再用 before+expect 绝对断言）；保存判据改为事实判定——点击后页面跳转或出现成功提示即算保存成功（此前傻等 toast 30–50 秒）；内置 P7「我知道了」/P8「确定」处理，保存前滚动到页底并做三重滚动校验。
+- **新增 `scripts/acct-in-plan.mjs`**：读素材库单计划快照 `align/matlib/plan-<id>.json`，判断某抖音号是否已在该计划里（输出 1/0），供 flow.sh 决定是否需要先加号。
+- 弹窗清单登记 P7（编辑页「建议您开启『联盟合作达人自动投』」→ 点「我知道了」）与 P8（保存后「确定要设置吗？」→ 点「确定」）。
+- 版本号 1.1.32。
+## 1.1.31（2026-12-11）
+
+- **「在投计划」只按 商品×抖音号 唯一命中（用户 2026-12-11 定）**：删掉 judge() 里「商品×负责人 最新在投计划」的兜底。该商品下找不到含该抖音号的在投计划时，判定直接写「需手动：计划里加抖音号」，回传表的 在投计划ID / 计划名 留空，不再指向一条不含该号的计划。依据实测：48 条当日同步过的在投计划里，23 条需加号行按 商品×抖音号 命中 0/23。
+- 版本号 1.1.31。
+## 1.1.30（2026-12-11）
+
+- **回传表状态与时间修正（实测发现）**：① 跑过 apply 但复核仍 `sel=0` 的「待补」行，不再被归到「未执行/待复核」，改归「未勾上（卡片在但点不动）」；`待核` 仍是「未执行/待复核」。②「处理时间」和说明里的时间原来直接截 ISO 串（显示 UTC，比本地少 8 小时），改为按东八区显示。③「实测状态」列不再回显判定值：`已添加` 显示 `已勾选（sel=1）`，其余显示复核说明（如「卡片在但未勾上（复核 sel=0）」）。
+- 版本号 1.1.30。
+
+## 1.1.29（2026-12-11）
+
+- **回传表改为「原表不动、只在末尾加列」（用户 2026-12-11 定）**：回传表现在以对齐表原样为底——列名、列顺序、行顺序全不改，只追加 `目标计划ID / 目标计划名 / 抖音号 / 视频ID / 说明-证据 / 处理时间` 六列；表里本来就有「处理情况」列时，状态直接写进那一列，不再另起一列重名。判定 JSON 里同时存下原表整块（`rawHead`/`rawRows`/`src`），所以 `back` 不需要再读原文件，也不怕原文件被改。
+- 原始「日期」列如果是 Excel 日期序列号，回传表里格式化成 `YYYY-MM-DD`。
+- 主表 sheet 名改为 `回传`；`需人工`、`统计` 两张附表保留（附表行序不为准，只当索引）。
+- 版本号 1.1.29。
+
+## 1.1.28（2026-12-11）
+
+- **定点补素材执行改为 shell 执行器（用户 2026-12-11 批准）**：`align-add.mjs apply` 原来用 `spawnSync` 起 `newmat.mjs` 子进程，DSH 沙箱下 node 再 spawn node 被拒（`EPERM`），表现为每组 `rc=null`、0 秒、日志空白，只有提权才跑得动。新增 `scripts/align-add-apply.sh`：先 `align-add.mjs queue` 出「计划 / 抖音号 / 账户 / 行号」清单，bash 逐条起 `newmat.mjs`，再 `align-add.mjs record` 回读素材库写状态；不 spawn、不需要提权，单组耗时与原来一致。
+- 新增子命令 `queue`（把 `report` 的执行组写成 TSV，`--only/--limit` 生效）与 `record`（按单次日志 + 判定 JSON 复核一个组并写 `align/align-add-state.json`）。`apply` 保留；`spawnSync` 失败时日志打 `SPAWN-FAIL <错误>` 并提示改用 shell 执行器，不再只留 `rc=null`。
+- 状态映射修正：有卡但目标 vid 不在该抖音号卡列表时记「素材未就绪，需手动（cand=0，不是点不动）」，不再误标「未勾上（卡片在但点不动）」；12-11 的 沐熊熊呀 / 你咋又这样 / 晚晚不晚 三条即属此类。
+- 版本号 1.1.28。
+
+## 1.1.27（2026-12-11）
+
+- **在投集合改读素材库新鲜度（用户 2026-12-11 定）**：`align-add.mjs report` 原来用 `align/plans-live-*.json` 的「投放中」判在投，那份清单靠 `snapshot.mjs` 全量重扫才更新（每计划整页导航，45 条约 50 分钟）。现在改为按素材库 `align/matlib/plan-<计划ID>.json` 的 `syncedAt` 取近期同步过的计划（默认 24 小时内，`--fresh-hours=N` 可调）；素材库全空时才回落 plans-live。日志 `CONTEXT` 增加 `src=` 标明来源。
+- **文档写死「严禁私自跑 snapshot」**：`SKILL.md`（素材库三来源、与快照分工、三个关键、两层证据）与 `references/08-定点补素材.md` 在投清单条目统一改为「素材库随任何素材变动动作实时更新 + 没有用户命令严禁跑 `snapshot.mjs`」。
+- 版本号 1.1.27。
+
+## 1.1.26（2026-12-11）
+
+- **`db.mjs build` 并入 `align/matlib/plan-<计划ID>.json`**（用户 2026-12-11 批准）：复制计划 / 补素材每次跑完只写单计划素材快照，总库 `align/db.json` 原来不读它，导致刚复制的新计划在总库里查不到、按总库核对素材会误判「没加」。现在 build 会把这些快照一并解析成同结构记录并入：`addTime` 取 `syncedAt`，`publishTime` 由卡片 `ct`（+08）换算成与 CSV 相同的 `YYYY-MM-DD HH:mm`，`mode` 记 `matlib`，并带 `vid` / `sel`（该卡在计划里的真实勾选态）。
+- 去重与优先级：CSV 记录优先，matlib 只补缺（同一条命中时把 `sel` 补给已有记录）；命中数分别计入 `dup`（CSV 内重复）与 `matlibDup`（与 CSV 或彼此重复），不静默丢弃。
+- 新增参数：`--matlib=DIR`（可多次/逗号分隔，默认 `$QC_WORKDIR/align/matlib`）、`--no-matlib`（退回 1.1.25 行为）。build 日志加 `matlibFiles=` / `matlibRaw=` / `matlibDup=`。
+- 实测（2026-12-11，账户 1860422794525708）：`rows 4111 -> 8794`（matlib 5501 条、其中 818 条重复），`plans 100 -> 117`、`awemes 242 -> 264`；三个新复制计划全部进库且 `sel` 计数与回执一致（1884248805251124=127 卡/48 勾、1884249274311911=71/51、1884249700382923=18/14）。
+
 ## 1.1.25（2026-12-11）
 
 - **三处素材添加统一「读卡」（用户 2026-12-11 选 C 方案）**：计划复制（`copy.mjs` → `pick-all.mjs`）、补素材（`newmat.mjs`）、定点补（`align-add.mjs` → `newmat.mjs`）原来各自写一套读卡/等卡，1.1.24 的提速只落在 `newmat.mjs` 一条链路上，复制链路每号仍固定多等 1.5 秒 + 空转滚动。抽出 `assets/cf-product/scripts/matcards.mjs` 作为唯一实现：`waitCards()`（150ms 轮询卡片数、空号「暂无可选视频」1.2s 判空、6s 上限记 `ACCT-SLOW`）、`collectCards()`（卡数 ≥12 补读一屏，读不到才回落老滚动循环）、`readCards()`、`POLL_JS`、`SCROLL_STEP`。点击与提交逻辑一概不动（勾选真实态校验是安全线）。

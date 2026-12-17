@@ -6,9 +6,11 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { pickAllOnTarget } from './pick-all.mjs';
-import { loadRule } from './selrule.mjs';
+import { loadRule, RECENT_DAYS } from './selrule.mjs';
 import { saveMatlib } from './matlib.mjs';
-import { connect, sleep, listPages, browserSend } from '../../live-control/scripts/cdp-lib.mjs';
+import { sleep, browserSend } from '../../live-control/scripts/cdp-lib.mjs';
+import { connect, listPages } from './cdpconn.mjs';
+import { ensureProductList } from './listtab.mjs';
 // 复制技能固定连 9223 的独立浏览器实例（与 9222 的巡航实例物理隔离，互不抢标签）。
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223';
 
@@ -20,7 +22,9 @@ const W = process.env.QC_WORKDIR || process.cwd();
 // 只读图不算发图。confirm 子命令负责产出截图 + 确认单；delete 没有有效确认单一律拒绝。
 // 确认单 5 分钟失效（用户 2026-12-04 定）：超时不报错，改为「重新加载 + 重新搜索」后继续删。
 // 批量模式（--batch / QC_BATCH=1，用户 2026-12-04 定）：不需要人工确认，同一界面直接删，只用行校验兜底。
-const RECEIPT_TTL_MS = 5 * 60 * 1000;
+// 1.1.57 F13：确认单有效期可配（QC_CONFIRM_TTL 分钟，默认 5）
+const RECEIPT_TTL_MIN = Math.max(1, Number(process.env.QC_CONFIRM_TTL || 5) || 5);
+const RECEIPT_TTL_MS = RECEIPT_TTL_MIN * 60 * 1000;
 const receiptPath = (planId) => path.join(W, 'qc', 'confirm', planId + '.json');
 const tokenFor = (planId, ts, shot) => crypto.createHash('sha1').update(planId + '|' + ts + '|' + shot).digest('hex').slice(0, 16);
 const nowIso = () => new Date().toISOString();
@@ -235,6 +239,15 @@ async function openList(page, aavid) {
 
 // 列表页默认可能停在「全店托管」，必须先切到「商品自选」才有计划搜索框
 async function ensurePlanList(page) {
+  // 1.1.45：统一走 listtab 守卫（JS 点击 -> 真实鼠标 -> 重载，三轮校验，失败截图抛错）
+  try {
+    await ensureProductList(page, { log: (m) => mark('listtab', m), sleep, needStatus: false, shotPath: path.join(W, 'qc', 'listtab-copy.png') })
+    await sweepBubbles(page, 'tabs')
+    mark('search-box', 'ok')
+    return true
+  } catch (e) {
+    mark('listtab-fail', String(e.message).slice(0, 120))
+  }
   const clickLeaf = async (w) => page.eval('(() => { const els=[...document.querySelectorAll("*")].filter(x=>x.children.length===0 && (x.innerText||"").trim()===' + JSON.stringify(w) + ' && x.getBoundingClientRect().width>0); if(!els.length) return "missing"; els[els.length-1].click(); return "clicked" })()');
   // 1) 先切「计划视图」（页面上有 商品视图/计划视图 两级），2) 再切「商品自选」，3) 才出现计划搜索框
   const r1 = await clickLeaf('计划视图');
@@ -293,7 +306,7 @@ async function cmdDelete() {
     if (rc.token !== token) throw new Error('拒绝删除：TOKEN 与确认单不一致（应为 ' + rc.token + '；TOKEN 必须作为第 5 个位置参数原样传入）');
     if (!rc.userAck) throw new Error('拒绝删除：确认单没有用户确认语（userAck）。用户回复「确认删除」后，先跑 copy.mjs ack <aavid> <计划ID>');
     if (!fs.existsSync(rc.shot)) throw new Error('拒绝删除：确认截图文件丢失 ' + rc.shot);
-    if (Date.now() - rc.ts > RECEIPT_TTL_MS) { mark('receipt-stale', Math.round((Date.now() - rc.ts) / 1000) + 's>5min，改为 reload+重搜'); }
+    if (Date.now() - rc.ts > RECEIPT_TTL_MS) { mark('receipt-stale', Math.round((Date.now() - rc.ts) / 1000) + 's>' + RECEIPT_TTL_MIN + 'min，改为 reload+重搜'); }
     else { receipt = rc; mark('receipt-ok', rc.shot + ' @ ' + new Date(rc.ts).toISOString()); }
   }
   const page = await connectFor(aavid);
@@ -319,6 +332,8 @@ async function cmdDelete() {
   mark('confirm-clicked');
   const gone = await wait(page, '(() => { const t = document.body.innerText || ""; if (t.indexOf("删除成功") < 0) return false; const rows = [...document.querySelectorAll("tbody tr")].filter(r => (r.innerText || "").indexOf("ID：") >= 0); return rows.length === 0 })()', 75000);
   mark('deleted', gone ? 'ok' : 'timeout');
+  // 1.1.52：删除即从在投基准里减掉
+  try { const pf = path.join(W, 'align', 'matlib', 'plan-' + planId + '.json'); if (fs.existsSync(pf)) { const j = JSON.parse(fs.readFileSync(pf, 'utf8')); j.live = false; j.liveCheckedAt = new Date().toISOString(); fs.writeFileSync(pf, JSON.stringify(j, null, 1)); mark('live-off', planId) } } catch (e) {}
   // 不要 page.close()：会关掉标签页
   process.exit(gone ? 0 : 4);
 }
@@ -534,6 +549,9 @@ async function ensureMetric24(page) {
     const p2 = JSON.parse(s2);
     if (p2.checked) { mark('metric24', 'ok(clicked)'); return 'ok' }
     if (att > 0) { await clearBlockers(page).catch(() => {}); await dismissBubbles(page, 0).catch(() => {}); await sleep(600) }
+    // P5（2026-12-14 用户批准 A）：口径单选上方的引导气泡会吞点击 → 点前先把鼠标移到空白处消气泡
+    try { await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 30, y: 740 }, 8000) } catch (e) {}
+    await sleep(400)
     await clickAt(page, p2.x, p2.y)
     for (let i = 0; i < 8; i++) {
       await sleep(350);
@@ -653,7 +671,9 @@ function loadWhitelist() {
   const j = JSON.parse(fs.readFileSync(file, 'utf8'));
   const titles = new Set(Object.keys(j.titles || {}));
   if (!titles.size && !j.rows) throw new Error('白名单文件里没有 titles/rows: ' + file);
-  const days = Number((j.rule && j.rule.recentDays) || 7);
+  // 1.1.36：窗口只认 selrule.RECENT_DAYS（白名单不再带时间），--days=N 临时覆盖
+  const _dArg = process.argv.find((x) => String(x).indexOf('--days=') === 0);
+  const days = Number(_dArg ? _dArg.split('=')[1] : RECENT_DAYS);
   // 同名标题 → 白名单里的多个「素材创建时间」（毫秒）；pick-all 用它在同名卡片里挑最接近的一张
   const ctMap = new Map();
   for (const [t, e] of Object.entries(j.titles || {})) {
@@ -871,6 +891,8 @@ async function cmdAll() {
   if (!pick) throw new Error('发布后按名字搜不到新计划（' + String((lastErr && lastErr.message) || '').slice(0, 120) + '）');
   const newId = pick.id;
   mark('new-plan', newId + ' ' + wantName);
+  // 1.1.52：新计划进在投基准
+  try { const pf = path.join(W, 'align', 'matlib', 'plan-' + newId + '.json'); if (fs.existsSync(pf)) { const j = JSON.parse(fs.readFileSync(pf, 'utf8')); j.live = true; j.liveCheckedAt = new Date().toISOString(); fs.writeFileSync(pf, JSON.stringify(j, null, 1)); mark('live-on', newId) } } catch (e) {}
   const matArgs = onlyFlag ? ['materials', aavid, newId, paramsFile, '--only', '--row-ready'] : ['materials', aavid, newId, paramsFile, '--row-ready'];
   if (wlFlag) matArgs.push(wlFlag);
   PREPAGE = page;

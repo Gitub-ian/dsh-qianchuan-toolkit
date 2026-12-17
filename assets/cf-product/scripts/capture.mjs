@@ -2,7 +2,9 @@
 // 抓取乘方-推商品计划参数：列表搜 ID -> 唯一命中 -> 详情页 抖音号/素材 -> params.json
 // 用法: node capture.mjs <aavid> <planId> <outJson> [newDateSuffix]
 import fs from 'node:fs';
-import { connect, sleep, listPages } from '../../live-control/scripts/cdp-lib.mjs';
+import { sleep } from '../../live-control/scripts/cdp-lib.mjs';
+import { connect, listPages } from './cdpconn.mjs';
+import { ensureProductList } from './listtab.mjs';
 // 复制技能固定连 9223 的独立浏览器实例（与 9222 的巡航实例物理隔离，互不抢标签）。
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223';
 
@@ -156,6 +158,8 @@ const page = await pageFor();
 await page.send('Page.navigate', { url: listUrl }, 20000);
 mark('nav-done');
 await sleep(3000);
+// 1.1.45：抓参数前统一确认列表在「商品自选」（同 listtab），失败先留证再继续（prepFn 里还有一次自带切 view）
+try { await ensureProductList(page, { log: mark, sleep, needStatus: false, shotPath: (process.env.QC_WORKDIR || process.cwd()) + '/qc/listtab-capture.png' }) } catch (e) { mark('listtab-fail', String(e.message).slice(0, 120)) }
 if (process.argv.includes('--deleted')) {
   await page.eval('(() => { const T = (s) => (s || "").replace(/[\s]+/g, " ").trim(); const a = [...document.querySelectorAll("*")].filter((x) => x.children.length === 0 && T(x.innerText) === "计划视图").pop(); if (a) a.click(); const b = [...document.querySelectorAll("*")].filter((x) => x.children.length === 0 && T(x.innerText) === "商品自选").pop(); if (b) b.click(); return 1 })()', undefined, 20000);
   await sleep(5000);

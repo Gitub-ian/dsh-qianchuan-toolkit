@@ -7,7 +7,32 @@
 // 单张卡片：取同标题里「创建时间离卡片发布时间最近」的一行，按该行类别判定。
 //   黑白条件互斥（>1.5 与 <1.4），一行不可能同时命中两类——同一标题多条素材也不会串行。
 
-export const SELRULE_VER = 1
+export const SELRULE_VER = 2
+// ===== 1.1.36（用户 2026-12-15 定）素材勾选统一规则 =====
+// 凡涉及素材勾选（复制计划 / 在投补素材 / 定点补素材）只认这里，别处不许再写时间常量。
+//   规则 A｜黑白名单 = 素材质量，与时间无关（whitelist.mjs build -> whitelist JSON 的 titles/rows）
+//   规则 B｜时间窗口 = 近 RECENT_DAYS 天，独立一条；--days=N 只作临时覆盖
+//   公式：未勾选 且 非黑 且（标题命中白名单 或 发布时间在近 N 天）
+//   兜底：某号一张候选都没有、且原本一张没勾 -> 取最近发布 FALLBACK_TOP 条（非黑）
+export const RECENT_DAYS = 30
+export const FALLBACK_TOP = 3
+
+export function isCand(card, o = {}) {
+  if (!card || card.sel === 1) return false
+  if (o.cls === 'blk') return false
+  const ct = Number(card.ct) || 0
+  const win = Number(o.win != null ? o.win : Number(o.days || RECENT_DAYS) * 86400)
+  const nowS = Number(o.nowS || Date.now() / 1000)
+  return (ct > 0 && nowS - ct <= win) || o.cls === 'wl'
+}
+
+export function pickFallback(cards, o = {}) {
+  const top = Number(o.top || FALLBACK_TOP)
+  const ok = (cards || []).filter((c) => c && c.sel !== 1 && !(o.clsOf && o.clsOf(c) === 'blk'))
+  ok.sort((a, b) => (Number(b.ct) || 0) - (Number(a.ct) || 0))
+  return ok.slice(0, top)
+}
+
 
 export const normTitle = (s) => String(s == null ? '' : s).replace(/[\s\u00a0#＃]+/g, '')
 

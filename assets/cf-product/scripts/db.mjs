@@ -97,17 +97,67 @@ export function loadRecords(opts = {}) {
       }
     }
   }
+  // 1.1.26：并入 matlib 单计划快照（CSV 优先，matlib 只补缺；同一条重复计入 matlibDup）
+  const ml = opts.withMatlib === false ? { rows: [], sources: [] } : loadMatlib({ dirs: opts.matlibDirs })
+  const all = rows.concat(ml.rows)
   // 去重：同一计划 + 同号 + 同标题 + 同发布时间 视为同一条
-  const seen = new Set()
+  const seen = new Map()
   const uniq = []
   let dup = 0
-  for (const r of rows) {
+  let matlibDup = 0
+  for (const r of all) {
     const k = [r.planId, normNick(r.aweme), norm(r.title), r.publishTime].join('|')
-    if (seen.has(k)) { dup++; continue }
-    seen.add(k)
+    const hit = seen.get(k)
+    if (hit) {
+      if (hit.sel == null && r.sel != null) hit.sel = r.sel
+      if (r.mode === 'matlib') matlibDup++
+      else dup++
+      continue
+    }
+    seen.set(k, r)
     uniq.push(r)
   }
-  return { rows: uniq, sources, dup, raw: rows.length }
+  return { rows: uniq, sources, dup, raw: rows.length, matlibSources: ml.sources, matlibRaw: ml.rows.length, matlibDup }
+}
+
+// 1.1.26（用户 2026-12-11 批准）：把 align/matlib/plan-<id>.json（复制/补素材每次跑完写出的单计划素材快照）
+// 也并进总库，否则刚复制的新计划只在单份文件里、按总库查素材会误判「没加」。
+export function matlibDirs(argv = []) {
+  const dirs = []
+  for (const v of argList(argv, 'matlib')) for (const p of v.split(',')) if (p.trim()) dirs.push(resolve(p.trim()))
+  if (!dirs.length) dirs.push(join(qcWorkdir(), 'align', 'matlib'))
+  return dirs
+}
+const fmtCt = (ct) => new Date(ct * 1000 + 8 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' ')
+
+export function loadMatlib(opts = {}) {
+  const dirs = opts.dirs || matlibDirs([])
+  const rows = []
+  const sources = []
+  for (const dir of dirs) {
+    if (!existsSync(dir)) continue
+    for (const f of readdirSync(dir).sort()) {
+      if (!/^plan-.*\.json$/i.test(f)) continue
+      const p = join(dir, f)
+      let j = null
+      try { j = JSON.parse(readFileSync(p, 'utf8')) } catch (e) { continue }
+      sources.push(p)
+      const planId = String(j.planId || f.replace(/^plan-/, '').replace(/\.json$/i, ''))
+      const planName = String(j.planName || '')
+      const addTime = String(j.syncedAt || '')
+      for (const aw of (Array.isArray(j.awemes) ? j.awemes : [])) {
+        const name = String((aw && aw.name) || '').trim()
+        if (!name) continue
+        for (const c of (Array.isArray(aw.cards) ? aw.cards : [])) {
+          const title = String((c && c.title) || '').trim()
+          if (!title) continue
+          const ct = Number(c.ct) || 0
+          rows.push({ addTime, planId, planName, aweme: name, title, publishTime: ct ? fmtCt(ct) : '', mode: 'matlib', vid: String(c.vid || ''), sel: c.sel })
+        }
+      }
+    }
+  }
+  return { rows, sources }
 }
 
 export function dbPath(argv = []) {
@@ -126,13 +176,14 @@ function main() {
   const excludes = argList(argv, 'exclude')
   if (cmd === 'build' || cmd === 'stats') {
     const t0 = Date.now()
-    const { rows, sources, dup, raw } = loadRecords({ dirs: recordDirs(argv), excludes })
-    const db = { builtAt: new Date().toISOString(), sources, raw, dup, count: rows.length, rows }
+    const withMatlib = !argv.includes('--no-matlib')
+    const { rows, sources, dup, raw, matlibSources, matlibRaw, matlibDup } = loadRecords({ dirs: recordDirs(argv), excludes, withMatlib, matlibDirs: matlibDirs(argv) })
+    const db = { builtAt: new Date().toISOString(), sources, raw, dup, matlibSources, matlibRaw, matlibDup, count: rows.length, rows }
     const p = join(outDir, 'db.json')
     writeFileSync(p, JSON.stringify(db, null, 1), 'utf8')
     const plans = new Set(rows.map((r) => r.planId))
     const nicks = new Set(rows.map((r) => normNick(r.aweme)))
-    console.log('DB-BUILD files=' + sources.length + ' raw=' + raw + ' rows=' + rows.length + ' dup=' + dup + ' plans=' + plans.size + ' awemes=' + nicks.size + ' ms=' + (Date.now() - t0))
+    console.log('DB-BUILD files=' + sources.length + ' raw=' + raw + ' rows=' + rows.length + ' dup=' + dup + ' matlibFiles=' + matlibSources.length + ' matlibRaw=' + (matlibRaw || 0) + ' matlibDup=' + (matlibDup || 0) + ' plans=' + plans.size + ' awemes=' + nicks.size + ' ms=' + (Date.now() - t0))
     console.log('DB-PATH ' + p)
     if (cmd === 'stats') {
       const byPlan = new Map()
@@ -147,7 +198,7 @@ function main() {
     }
     return
   }
-  console.log('用法: node db.mjs build|stats [--records=DIR] [--out=DIR] [--exclude=SUBSTR]')
+  console.log('用法: node db.mjs build|stats [--records=DIR] [--matlib=DIR] [--no-matlib] [--out=DIR] [--exclude=SUBSTR]')
   process.exitCode = 2
 }
 

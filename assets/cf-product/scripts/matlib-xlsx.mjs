@@ -1,7 +1,8 @@
 // matlib-xlsx.mjs —— 在投素材库（素材库表单）导出
 // 读 $QC_WORKDIR/align/matlib/plan-*.json（newmat 补素材时自动全量写入），
 // 输出 xlsx：素材明细 / 计划汇总 / 说明。
-// 用法: node matlib-xlsx.mjs [--dir=align/matlib] [--out=align/素材库表单-YYYY-MM-DD.xlsx] [--aavid=ID]
+// 用法: node matlib-xlsx.mjs [--dir=align/matlib] [--out=align/素材库表单-YYYY-MM-DD.xlsx] [--aavid=ID] [--only=计划ID,...] [--since=<epoch秒|ISO时间>]
+// 1.1.58 E5：--only/--since 只导指定/变动计划（默认文件名带 -增量-HHmmss，不覆盖当日全量表）
 import fs from 'node:fs'
 import path from 'node:path'
 import { writeXlsx } from './xlsx.mjs'
@@ -13,8 +14,28 @@ const DIR = path.isAbsolute(argOf('dir', '')) ? argOf('dir', '') : path.join(W, 
 const p2 = (n) => String(n).padStart(2, '0')
 const today = new Date()
 const dstr = today.getFullYear() + '-' + p2(today.getMonth() + 1) + '-' + p2(today.getDate())
-const OUT = argOf('out', '') || path.join(W, 'align', '素材库表单-' + dstr + '.xlsx')
 const AVID = argOf('aavid', '')
+const ONLY = argOf('only', '')
+const SINCE_RAW = argOf('since', '')
+const onlySet = ONLY ? new Set(ONLY.split(',').map((x) => String(x).trim()).filter(Boolean)) : null
+const sinceTs = (() => {
+  if (!SINCE_RAW) return null
+  if (/^\d+(\.\d+)?$/.test(SINCE_RAW)) return Number(SINCE_RAW)
+  const d = new Date(SINCE_RAW)
+  if (isNaN(d.getTime())) { console.error('ERR-BAD-SINCE --since 无法解析: ' + SINCE_RAW + '（用 epoch 秒或 ISO 时间）'); process.exit(2) }
+  return Math.floor(d.getTime() / 1000)
+})()
+const tsSec = (v) => {
+  if (v === null || v === undefined || v === '') return 0
+  if (typeof v === 'number') return v > 1e12 ? Math.floor(v / 1000) : v
+  const n = Number(v)
+  if (!Number.isNaN(n)) return n > 1e12 ? Math.floor(n / 1000) : n
+  const d = new Date(v); return isNaN(d.getTime()) ? 0 : Math.floor(d.getTime() / 1000)
+}
+const hhmmss = () => { const d = new Date(); const q = (n) => String(n).padStart(2, '0'); return q(d.getHours()) + q(d.getMinutes()) + q(d.getSeconds()) }
+const OUT = argOf('out', '') || (onlySet || sinceTs !== null
+  ? path.join(W, 'align', '素材库表单-' + dstr + '-增量-' + hhmmss() + '.xlsx')
+  : path.join(W, 'align', '素材库表单-' + dstr + '.xlsx'))
 
 const files = fs.existsSync(DIR) ? fs.readdirSync(DIR).filter((f) => /^plan-.*\.json$/.test(f)) : []
 const plans = []
@@ -22,6 +43,8 @@ for (const f of files) {
   try {
     const j = JSON.parse(fs.readFileSync(path.join(DIR, f), 'utf8'))
     if (AVID && String(j.aavid || '') !== String(AVID)) continue
+    if (onlySet && !onlySet.has(String(j.planId))) continue
+    if (sinceTs !== null && tsSec(j.syncedAt) < sinceTs) continue
     plans.push(j)
   } catch (e) { console.log('SKIP-BAD ' + f + ' ' + String(e.message).slice(0, 80)) }
 }
@@ -58,4 +81,5 @@ writeXlsx(OUT, [
   { name: '计划汇总', rows: sum, widths: [18, 34, 10, 10, 10, 8, 8, 18], freeze: true, filter: true, header: true },
   { name: '说明', rows: note, widths: [12, 90], header: false },
 ])
+console.log('MATLIB-XLSX plans=' + sorted.length + ' mats=' + mats + ' sel=' + selN + ' filter=' + (onlySet ? 'only=' + onlySet.size : (sinceTs !== null ? 'since=' + SINCE_RAW : '全量')) + ' out=' + OUT)
 console.log('MLIB files=' + files.length + ' plans=' + plans.length + ' mats=' + mats + ' sel=' + selN + ' out=' + OUT)

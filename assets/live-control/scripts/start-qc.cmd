@@ -31,6 +31,8 @@ start "" "%BROWSER%" ^
  --user-data-dir="%PROFILE%" ^
  --no-first-run ^
  --no-default-browser-check ^
+ --disable-session-crashed-bubble ^
+ --noerrdialogs ^
  --start-maximized ^
  --disable-background-timer-throttling ^
  --disable-renderer-backgrounding ^

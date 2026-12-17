@@ -7,12 +7,28 @@
 #   bash batch-copy.sh <aavid> <queue.txt> --auto           # 批量模式（用户说「批量复制」时）：不等确认，逐条删+建，每条成功推 QQ/企业微信
 #   bash batch-copy.sh <aavid> <queue.txt> --dry            # 只抓参数（capture）验证队列/状态，不删不建
 #
-# 队列文件：每行 计划ID [后缀] [ROI]；# 开头为注释；后缀缺省=当天 MMDD
+# 队列文件：每行 计划ID [后缀] [ROI] [口径]；# 开头为注释；后缀缺省=当天 MMDD；口径写 1h 则强制 1 小时净成交（1.1.38）
 # 状态目录：$QC_WORKDIR/qc/batch/<队列名>/：<计划ID>.log / .token / .done、results.tsv、failed.txt
 # 安全：删除前必须 confirm 出确认单（唯一命中该 ID 的行 + 截图 + TOKEN），delete 内部再做一次唯一行校验
 set -u
 
-NODE="${QC_NODE:-node}"
+# 1.1.41（用户 2026-12-16 批准 A）：本机未装系统 node（PATH 里没有），自动在 DSH runtime / 常见安装目录找 node.exe
+find_node(){
+  local c
+  if [ -n "${QC_NODE:-}" ] && [ -x "$QC_NODE" ]; then printf '%s' "$QC_NODE"; return 0; fi
+  for c in \
+    "$HOME"/.dsh/dsh-runtimes/*/dependencies/node/bin/node.exe \
+    /c/Users/*/.dsh/dsh-runtimes/*/dependencies/node/bin/node.exe \
+    "/c/Program Files/nodejs/node.exe" \
+    "/c/Program Files (x86)/nodejs/node.exe"; do
+    [ -x "$c" ] && { printf '%s' "$c"; return 0; }
+  done
+  c="$(command -v node 2>/dev/null || true)"
+  [ -n "$c" ] && { printf '%s' "$c"; return 0; }
+  return 1
+}
+NODE="$(find_node || true)"
+[ -z "$NODE" ] && { echo "ERR 找不到 node：请设置 QC_NODE=<node.exe 全路径> 后重试" >&2; exit 3; }
 S="$(cd "$(dirname "$0")" && pwd)"
 AAVID="${1:-}"; QUEUE="${2:-}"
 if [ -z "$AAVID" ] || [ -z "$QUEUE" ]; then
@@ -47,6 +63,7 @@ while IFS= read -r line <&3 || [ -n "$line" ]; do
   ID="$(printf "%s" "$rest" | awk "{print \$1}")"
   SFX="$(printf "%s" "$rest" | awk "{print \$2}")"; [ -n "$SFX" ] || SFX="$SUFFIX_DEFAULT"
   ROI="$(printf "%s" "$rest" | awk "{print \$3}")"
+  MET="$(printf "%s" "$rest" | awk "{print \$4}")"
   [ -n "$ID" ] || continue
   if [ -f "$ST/$ID.done" ]; then echo "SKIP-DONE $ID"; continue; fi
   N=$((N+1))
@@ -61,6 +78,9 @@ while IFS= read -r line <&3 || [ -n "$line" ]; do
     "$NODE" "$S/capture.mjs" "$AAVID" "$ID" "$PARAMS" "$SFX" >> "$LOG" 2>&1 || fail "capture 失败（见 $LOG）"
     if [ -n "$ROI" ]; then
       "$NODE" -e "const fs=require(\"fs\");const f=process.argv[1];const j=JSON.parse(fs.readFileSync(f,\"utf8\"));j.roi=process.argv[2];fs.writeFileSync(f,JSON.stringify(j,null,1));console.log(\"ROI-SET \"+j.roi)" "$PARAMS" "$ROI" >> "$LOG" 2>&1 || fail "写 ROI 失败"
+    fi
+    if [ -n "$MET" ]; then
+      "$NODE" -e "const fs=require(\"fs\");const f=process.argv[1];const j=JSON.parse(fs.readFileSync(f,\"utf8\"));j.metric=process.argv[2];fs.writeFileSync(f,JSON.stringify(j,null,1));console.log(\"METRIC-SET \"+j.metric)" "$PARAMS" "$MET" >> "$LOG" 2>&1 || fail "写口径失败"
     fi
     grep -o "SUMMARY.*" "$LOG" | tail -1 || true
     if [ "$DRY" = "1" ]; then echo "DRY-CAPTURED $ID"; continue; fi

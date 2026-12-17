@@ -54,16 +54,19 @@ node scripts/align-add.mjs report "<对齐表.xlsx>" \
 node scripts/align-add.mjs plan "<对齐表.xlsx>" [--limit=5]
 
 # 3) 执行（动页面；每组一条 newmat，串行）
+#    推荐用 shell 执行器：不需要提权，逐条起 node
+bash scripts/align-add-apply.sh "<对齐表.xlsx>" [--only=2,3,4] [--limit=N]
+#    只有确认当前环境允许 node 再 spawn 子进程时才用下面这条
 node scripts/align-add.mjs apply "<对齐表.xlsx>" [--only=2,3,4] [--limit=N] [--days=7] [--dry-run]
 
-# 4) 回传表
+# 4) 回传表（原表不动，只在末尾加列：状态写进原有「处理情况」列）
 node scripts/align-add.mjs back "align/定点补素材-判定-<日期>.json" [--out=align/定点补素材-回传-<日期>.xlsx]
 ```
 
 ## 5. 三条输入（脚本自己找，不用用户手填）
 
 1. **对齐表 xlsx**：位置参数。必须含「带货产品 / 达人昵称 / 素材链接（含 v.douyin.com 短链）」；有「负责人」列就读。
-2. **在投计划清单**：`align/plans-live-*.json` 最新一份（`--plans=` 可指定）。没有就先跑 `snapshot.mjs`，否则定位一定错。
+2. **在投计划清单**：以**最近一次全量扫描的那一批计划**为准（1.1.34 起：按 `align/matlib/plan-*.json` 的 `syncedAt` 排序，相邻间隔 >120 分钟切批次，取计划数最多的那一批；`--sweep-gap-min=` 可调；`align/plans-live-*.json` 仅在素材库全空时兜底，`--plans=` 可指定）。**「24 小时内同步过即算在投」的旧规则已废**——它会把昨天扫过、今天已删的计划判成在投，反复搜已删 ID。跑前先跑一次全量 `newmat.mjs apply` 才有准确集合。**没有用户命令严禁跑 `snapshot.mjs`**（用户 2026-12-11 明确禁止私自跑：它每计划整页导航一次，很慢、页面反复刷新）。
 3. **素材库**：`align/matlib/plan-<计划ID>.json`（`--matlib=` 可指定）。库越新，`待核` 越少。
 
 辅助：`align/whitelist-*.json`（黑/白口径）、`qc/params-*.json`（商品ID）、`qc/links-cache.json`（短链→vid，解析过就不再请求抖音）。
@@ -102,3 +105,15 @@ node scripts/newmat.mjs apply <aavid> --days=<N> --plan=<计划ID> --acct=<抖�
 5. **短链必须带 `https://v.douyin.com/`**；纯标题/纯视频ID 的行会判 `短链解析失败`。
 6. **对齐表被 Excel 打开**时写同名 xlsx 会 `EBUSY`；输出名带日期，别覆盖用户正在编辑的表。
 7. **apply 前必须确认浏览器停在「计划视图 → 商品自选」**；跑错页面表现是全部 `ACCT-MISS` 或 `OUT-OF-VIEW`。
+
+## 9. 一条命令跑完（1.1.32 起，推荐）
+
+```bash
+bash scripts/flow.sh "<对齐表.xlsx>" [--only=12,19] [--limit=N] [--pair=计划ID:抖音号] [--force] [--aavid=账户ID]
+```
+
+- 内部顺序：`align-add.mjs queue` 出清单 → `acct-in-plan.mjs` 判号是否已在计划 → 不在才 `edit-plan.mjs run` 加号并保存 → `newmat.mjs apply --plan --acct` **定向**补素材（不枚举全计划）→ `align-add.mjs record` 写状态 → 末尾 `back` 出回传表。
+- 断点：每组完成写 `qc/apply/done/<计划ID>__<抖音号>.done`，重跑自动跳过；`--force` 忽略。
+- 一个标签页跑到底（`QC_NOCLOSE=1`）：不关标签、不新开标签；页面停在编辑页时在同一标签导航回列表再搜下一条。
+- 环境：`QC_WORKDIR`、`QC_CDP_PORT`（默认 9223）、`QC_NODE`（node 绝对路径）、`QC_SCRIPTS`（默认插件 scripts 目录）。
+- 日志：`qc/apply/flow-<时间>.log`，末行 `FLOW-DONE 组= 成功= 跳过= 失败=`。

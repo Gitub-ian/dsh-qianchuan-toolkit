@@ -1,5 +1,6 @@
 // whitelist.mjs —— 从素材数据库 xlsx 生成素材判据表（白名单 / 黑名单 / 中性）
-// 用法: node whitelist.mjs build <素材数据库.xlsx> [--out=FILE] [--roi=1.5] [--roi-lt=1.4] [--cost=200] [--cost-zero=80] [--days=7]
+// 用法: node whitelist.mjs build <素材数据库.xlsx> [--out=FILE] [--roi=1.5] [--roi-lt=1.4] [--cost=200] [--cost-zero=80]
+// 1.1.36（用户 2026-12-15 定）：白名单只存素材质量（优质/劣质），不含时间字段；时间窗口统一在 selrule.RECENT_DAYS
 // 产出 JSON: { builtAt, source, rule, stat, rows: { <归一化标题>: [[ct, roi, cost, cls], ...] }, titles: {...} }
 //   cls: 2=白名单(ROI>1.5)
 //        1=黑名单(整体消耗>200 且 ROI<1.4；或 整体消耗>80 且 ROI=0；ROI 的 - 记 0)
@@ -23,7 +24,6 @@ export function build(inFile, opts = {}) {
   const roiLt = Number(opts.roiLt || 1.4)
   const costGt = Number(opts.cost || 200)
   const costZeroGt = Number(opts.costZero || 80)
-  const days = Number(opts.days || 7)
   const sheets = readXlsx(inFile)
   const sh = sheets.find((s) => s.name === 'Sheet1') || sheets[0]
   if (!sh || !sh.rows.length) throw new Error('没读到工作表')
@@ -74,7 +74,7 @@ export function build(inFile, opts = {}) {
   const out = {
     builtAt: new Date().toISOString(),
     source: path.basename(inFile),
-    rule: { metric: '1小时净成交', field: '综合营销ROI', key: '标题+发布时间(消歧)', roiGt, roiLt, costGt, costZeroGt, recentDays: days, note: noteBlack },
+    rule: { metric: '1小时净成交', field: '综合营销ROI', key: '标题+发布时间(消歧)', roiGt, roiLt, costGt, costZeroGt, note: noteBlack },
     stat: {
       rows: rowsN, withCt, noCt, wl, blk, mid,
       titles: Object.keys(titles).length, allTitles: Object.keys(rows).length, dupTitles, noName,
@@ -91,12 +91,12 @@ export function build(inFile, opts = {}) {
 function main() {
   const argv = process.argv.slice(2)
   const cmd = argv[0]
-  if (cmd !== 'build') { console.log('usage: node whitelist.mjs build <素材数据库.xlsx> [--out=FILE] [--roi=1.5] [--roi-lt=1.4] [--cost=200] [--cost-zero=80] [--days=7]'); process.exit(2) }
+  if (cmd !== 'build') { console.log('usage: node whitelist.mjs build <素材数据库.xlsx> [--out=FILE] [--roi=1.5] [--roi-lt=1.4] [--cost=200] [--cost-zero=80]'); process.exit(2) }
   const inFile = argv[1]
   if (!inFile) { console.log('缺少素材数据库路径'); process.exit(2) }
   const arg = (k, d) => { const a = argv.find((x) => x.startsWith('--' + k + '=')); return a ? a.split('=')[1] : d }
   const outFile = pickOut(argv) || path.join(path.dirname(inFile), 'whitelist-' + new Date().toISOString().slice(0, 10) + '.json')
-  const o = build(inFile, { roi: arg('roi', '1.5'), roiLt: arg('roi-lt', '1.4'), cost: arg('cost', '200'), costZero: arg('cost-zero', '80'), days: arg('days', '7') })
+  const o = build(inFile, { roi: arg('roi', '1.5'), roiLt: arg('roi-lt', '1.4'), cost: arg('cost', '200'), costZero: arg('cost-zero', '80') })
   fs.writeFileSync(outFile, JSON.stringify(o, null, 1))
   console.log('WL-OUT ' + outFile + ' bytes=' + fs.statSync(outFile).size)
   process.exit(0)

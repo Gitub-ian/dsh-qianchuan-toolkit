@@ -5,7 +5,8 @@
 process.env.QC_CDP_PORT = process.env.QC_CDP_PORT || '9223'
 import fs from 'node:fs'
 import path from 'node:path'
-import { connect, listPages } from '../../live-control/scripts/cdp-lib.mjs'
+import { connect, listPages } from './cdpconn.mjs'
+import { ensureProductList } from './listtab.mjs'
 
 const argv = process.argv.slice(2)
 const aavid = argv[0]
@@ -54,8 +55,9 @@ async function openList() {
     try { await key('Escape', 27) } catch (e) {}
     await sleep(300)
     await waitJs("document.body.innerText.indexOf('计划视图') >= 0 || document.body.innerText.indexOf('商品自选') >= 0", 25000)
-    await clickExact('计划视图'); await sleep(1200)
-    await clickExact('商品自选'); await sleep(2600)
+    // 1.1.45：统一走 listtab 守卫（JS 点击 -> 真实鼠标 -> 重载，三轮校验，失败截图）
+    try { await ensureProductList(page, { log: logLine, sleep, needStatus: false, shotPath: path.join(W, 'qc', 'listtab-snapshot.png') }) } catch (e) { logLine('LISTTAB ' + String(e.message).slice(0, 120)) }
+    await sleep(1000)
     let n = (await pageRows()).length
     if (!n) {
       const b = await page.eval(CHIP_AT('商品自选'), 15000).catch(() => 'null')
