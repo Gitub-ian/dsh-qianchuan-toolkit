@@ -4,7 +4,7 @@
 
 | 技能 | 干什么 |
 |---|---|
-| `qianchuan-live-control` | 直播盯盘 + 一键控量：在自然小时的 :15/:30/:45/:55 读分时数据，当前小时消耗**超过 200 元**且净成交 ROI 低于阈值，就给该抖音号提交一键控量（默认 200 元 / 0.5 小时），提交后回读计划日志核对。 |
+| `qianchuan-live-control` | 直播盯盘 + 一键控量：在自然小时的 :05/:15/:30/:45/:55 读分时数据（:05 回读上小时定稿值），当前小时消耗**超过 200 元**且净成交 ROI 低于阈值，就给该抖音号提交一键控量（默认 200 元 / 0.5 小时），提交后回读计划日志核对。另带一条**只读**的素材数据巡航（每 :10/:40 读素材当天累计，低效素材汇总通知，见下文）。 |
 | `qianchuan-cf-product` | 乘方「推商品」一个技能三件事：① 计划复制（搜原计划 → 抓参数 → 确认 → 删除 → 重建 → 按白名单 / 近 7 天勾素材）；② 补素材（近 N 天新发布素材逐号补进在投计划，顺带全量刷新在投素材库表单）；③ 素材核对（只读快照 + 在投素材库 + 对齐表核查，出三表 xlsx）。 |
 
 两个技能的脚本都在自己的 `assets/*/scripts/` 下，只依赖 Node 18+ 内置模块和一个带调试端口的浏览器。
@@ -48,7 +48,7 @@ node assets/live-control/scripts/hourly.mjs --once --dry-run
 # 4) 确认没问题再真跑；提交成功会自动读日志核对
 node assets/live-control/scripts/hourly.mjs --once
 
-# 5) 常驻（按节点 :15/:30/:45/:55）
+# 5) 常驻（按节点 :05/:15/:30/:45/:55）
 node assets/live-control/scripts/hourly.mjs --watch
 ```
 
@@ -56,7 +56,7 @@ node assets/live-control/scripts/hourly.mjs --watch
 
 | 项 | 默认 |
 |---|---|
-| 判定节点 | 每小时 :15 / :30 / :45 / :55 |
+| 判定节点 | 每小时 :05 / :15 / :30 / :45 / :55（:05 回读上小时定稿值） |
 | 判定字段 | 当前小时净成交 ROI |
 | 触发 | ROI < 2.40 且本小时已有消耗 |
 | 动作 | 一键控量，预算 200 元 |
@@ -71,6 +71,30 @@ node assets/live-control/scripts/hourly.mjs --watch
 默认只写本地 `notifications.jsonl`。要收推送就在 `<数据目录>/notify.json` 里配通道（企业微信、飞书、钉钉、Server酱、PushPlus、Bark、QQ 官方机器人、OneBot），示例见 `docs/notify.sample.json`。
 
 只有异常才推：提交失败、日志核对不一致、账号/页面多次失败、读数据失败、同名抖音号跨账号歧义。**控量成功、轮空、未开播、ROI 达标都不打扰。** 自检：`node assets/live-control/scripts/notify.mjs --test`。
+
+素材数据巡航另有独立事件 `material`：命中低效素材才推一条汇总，0 命中静默。
+
+## 素材数据巡航（只读支线）
+
+控量之外，`qianchuan-live-control` 还带一条只读巡检：每 **:10 / :40** 打开计划「详情 → 素材 → 视频」，按「整体消耗」倒序读**当天累计**前 10 条，把**投放中**且明显亏钱的素材汇总推一条通知（企业微信 + QQ），附整页截图。**不控量、不暂停、不改任何计划。**
+
+| 条件（严格大于 / 严格小于） | 结论 |
+|---|---|
+| 整体消耗 **> 100 元** 且 1小时净成交ROI **< 1.50** | 低效 |
+| 整体消耗 **> 80 元** 且 1小时净成交ROI **= 0.00** | 低效 |
+
+- 只看「投放中」，追投与否都算；0 命中不推；**不做事重去重**，仍超线就每 30 分钟再推；
+- 排序先自检（读到的消耗必须严格降序，否则点表头重排并复核），错序不判定；
+- 视口临时拉宽到 3200×1000 整屏截图，10 行素材全列可见，落 `<数据目录>/shots/`；
+- 由 `daily-supervisor.mjs` 拉起、`watchdog.mjs` 查心跳自愈；`run-state.json` 暂停时不复活、不通知。
+
+```bash
+node assets/live-control/scripts/material-watch.mjs --once --dry-run        # 只读跑一轮
+node assets/live-control/scripts/material-watch.mjs --once --dry-run --demo # 演练通知格式与截图
+node assets/live-control/scripts/material-watch.mjs                          # 常驻 :10 / :40
+```
+
+规则可在 `targets.json` 的 `defaults.material` 覆盖：`nodes / costPoor / roiPoor / costZero`。
 
 ## 目录
 
@@ -104,5 +128,7 @@ QC_HOME="<数据目录>" node assets/live-control/scripts/daily-supervisor.mjs  
 QC_HOME="<数据目录>" node assets/live-control/scripts/daily-supervisor.mjs --plan     # 只看当前是否在窗口内
 node assets/live-control/scripts/daily-supervisor.mjs --start 08:00 --end 23:30       # 自定义窗口
 ```
+
+守夜同时负责拉起并看护**素材数据巡航**（`material-watch.mjs`）：窗口内死了自动重启，暂停期间不拉。
 
 开机自启模板在 `assets/live-control/autostart/`：`qc-cruise-autostart.vbs`（登录后确保调试 Chrome 再起守夜，需 `QC_BASE` 指向本包目录）、`start-cruise.cmd`、`stop-cruise.cmd`（先杀守夜再杀巡航）。详见该目录 README。

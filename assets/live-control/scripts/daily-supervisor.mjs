@@ -19,6 +19,7 @@ import { readState } from './runstate.mjs'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const HOURLY = process.env.QC_HOURLY || path.join(here, 'hourly.mjs')
 const WATCHDOG = process.env.QC_WATCHDOG || path.join(here, 'watchdog.mjs')
+const MATERIAL = process.env.QC_MATERIAL || path.join(here, 'material-watch.mjs')
 if (!fs.existsSync(HOURLY)) { console.error('找不到 hourly.mjs：' + HOURLY + '（可用 QC_HOURLY 指定）'); process.exit(2) }
 const HOME = process.env.QC_HOME || path.join(here, '..', 'prod')
 const argv = process.argv.slice(2)
@@ -88,6 +89,27 @@ function ensureWatchdog() {
   } catch (e) { log('拉起看门狗失败：' + e.message) }
 }
 
+// ---- 素材巡航：独立进程，和巡航一起启停；这里负责拉起，看门狗负责兜底 ----
+function materialAlive() {
+  try {
+    const n = Number(String(fs.readFileSync(path.join(HOME, 'material.pid'), 'utf8')).trim())
+    if (!n) return false
+    process.kill(n, 0)
+    return true
+  } catch (e) { return e.code === 'EPERM' }
+}
+function ensureMaterial() {
+  if (pausedNow()) return
+  if (!fs.existsSync(MATERIAL)) return
+  if (materialAlive()) return
+  try {
+    const out = fs.openSync(path.join(HOME, 'material.out.log'), 'a')
+    const c = spawn(process.execPath, [MATERIAL], { stdio: ['ignore', out, out], env: { ...process.env, QC_HOME: HOME }, detached: true, windowsHide: true })
+    c.unref()
+    log('素材巡航已拉起 pid ' + c.pid)
+  } catch (e) { log('拉起素材巡航失败：' + e.message) }
+}
+
 // ---- 每个窗口只推一次「已开工」 ----
 const WINDOW_STATE = path.join(HOME, '.window-notified.json')
 async function notifyWindowStart(w) {
@@ -149,7 +171,7 @@ log('守夜进程启动：每天 ' + START + ' 开始，次日 ' + END + ' 收�
 ensureWatchdog()
 // 暂停即自杀：即使外部没杀干净，30 秒内也会自己退出
 setInterval(() => { const st = readState(HOME); if (st.mode !== 'running') { log('巡航已暂停（' + st.mode + '），守夜进程退出'); process.exit(0) } }, 30000)
-setInterval(() => { try { ensureWatchdog() } catch (e) { /* 忽略 */ } }, 120000)
+setInterval(() => { try { ensureWatchdog(); ensureMaterial() } catch (e) { /* 忽略 */ } }, 120000)
 for (;;) {
   { const st = readState(HOME); if (st.mode !== 'running') { log('巡航已暂停（' + st.mode + '），守夜进程退出'); process.exit(0) } }
   const w = nextWindow()
@@ -160,6 +182,7 @@ for (;;) {
   }
   log('现在在窗口内（' + fmt(w.start) + ' ~ ' + fmt(w.end) + '），开始巡航')
   ensureWatchdog()
+  ensureMaterial()
   await notifyWindowStart(w).catch(() => {})
   const code = await runOnce()
   const still = nextWindow()

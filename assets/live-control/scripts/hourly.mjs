@@ -120,7 +120,16 @@ async function ensureAdMap(page, acct, adIds, stage) {
   return map
 }
 
-/** 该抖音号在当前小时的数据：优先用清单登记的 ads，没有就按 ad-map 反查 */
+// :05 轮 = 回读「上一小时」定稿数据：整点后平台还会补记消耗，净成交也会因退款回冲而变动，
+// 时中快照可能显示「ROI 达标」，定稿后其实已跌破阈值（2026-12-16 13时 2.89 → 1.93 就是这么漏的）。
+let PREV_ROUND = false
+function hourInfo() {
+  const b = PREV_ROUND ? new Date(Date.now() - 3600000) : new Date()
+  const p = (n) => String(n).padStart(2, '0')
+  return { at: b, hour: p(b.getHours()), day: b.getFullYear() + '-' + p(b.getMonth() + 1) + '-' + p(b.getDate()) }
+}
+
+/** 该抖音号在当前小时（:05 轮为上一小时）的数据：优先用清单登记的 ads，没有就按 ad-map 反查 */
 function targetHour(data, target, adMap) {
   const all = new Map()
   for (const r of data.rows || []) {
@@ -136,8 +145,12 @@ function targetHour(data, target, adMap) {
   if (!ads.length) {
     ads = Object.entries(adMap.ads || {}).filter(([, v]) => v.name === target.awemeName || (target.awemeUniqueId && v.uniqueId === target.awemeUniqueId)).map(([k]) => k)
   }
-  const hour = pad(new Date().getHours())
-  const rows = [...all.values()].filter((r) => ads.includes(r.adId) && r.hour.endsWith(hour + ':00'))
+  const hi = hourInfo()
+  const hour = hi.hour
+  const exact = hi.day + ' ' + hour + ':00'
+  const mine = [...all.values()].filter((r) => ads.includes(r.adId))
+  let rows = mine.filter((r) => r.hour === exact)
+  if (!rows.length) rows = mine.filter((r) => r.hour.endsWith(hour + ':00'))   // 兼容不同时间格式
   const merged = rows.reduce((a, r) => ({ cost: a.cost + r.cost, gmv: a.gmv + r.gmv, orders: a.orders + r.orders }), { cost: 0, gmv: 0, orders: 0 })
   return { hour, ads, rows, cost: merged.cost, gmv: merged.gmv, orders: merged.orders }
 }
@@ -216,8 +229,14 @@ async function gatherAccount(group) {
     const normalDecision = () => {
       if (!row.live) return { action: 'skip', reason: 'not-live：' + (row.status || '未在投放') }
       if (!hr.ads.length) return { action: 'skip', reason: 'no-ads：没有该抖音号的 ad_id（先跑一次映射）' }
-      if (!hr.rows.length) return { action: 'skip', reason: 'no-spend：本小时还没有消耗数据（刚开播或还没花钱）' }
-      return judgeHourly(target, hr, rule)
+      if (PREV_ROUND) {
+        // 上一小时整段都在停机期间 → 不判不控（对齐「停机状态不播报、不动作」）
+        if (hourInfo().at.getTime() + 3600000 <= runStartedAt()) return { action: 'skip', reason: 'downtime：上一小时处于停机，不判不控' }
+        // 同一小时已经在 :15–:55 控过 → 这一轮只回读定稿值，不重复提交
+        if (acts.some((a) => String(a.hour) === hourInfo().hour)) return { action: 'skip', reason: 'already-controlled：' + hourInfo().hour + ' 时已控过量，本轮回读不重复控' }
+      }
+      if (!hr.rows.length) return { action: 'skip', reason: PREV_ROUND ? 'no-prev-data：上一小时没有消耗数据（未开播或没花钱）' : 'no-spend：本小时还没有消耗数据（刚开播或还没花钱）' }
+      return judgeHourly(target, hr, rule, hourInfo().at)
     }
     // 执行顺序（用户定的，别再改）：
     //   刷新 → 读数据 → 先把「这小时要不要动」算出来；
@@ -627,7 +646,7 @@ function digestInfo(hs) {
   const hh = new Date(hs).getHours()
   const head = '千川巡航 · ' + hh + '点播报'
   if (!rounds.length) {
-    return { title: '⚠️' + head, level: 'warn', text: ['本小时 0 轮：没有收到任何巡航记录。', '如果不是你手动停的，请检查巡航是否还在跑。'].join('\n') }
+    return { title: '⚠️' + head, level: 'warn', rounds: 0, text: ['本小时 0 轮：没有收到任何巡航记录。', '如果不是你手动停的，请检查巡航是否还在跑。'].join('\n') }
   }
   const decisions = []
   let anomalies = 0
@@ -652,13 +671,14 @@ function digestInfo(hs) {
     lines.push('控量 ' + acts.length + ' 次（成功 ' + okN + ' / 失败 ' + (acts.length - okN) + '）：' + acts.map((a) => hm2(tms(a.ts)) + (a.ok ? ' ✅' : ' ❌')).join('、'))
   }
   lines.push('异常 ' + anomalies + ' 条' + (kinds.size ? '（' + [...kinds].map(([k, n]) => k + '×' + n).join(' / ') + '）' : ''))
-  return { title: (anomalies ? '⚠️' : '') + head, text: lines.join('\n'), level: anomalies ? 'warn' : 'info' }
+  return { title: (anomalies ? '⚠️' : '') + head, text: lines.join('\n'), level: anomalies ? 'warn' : 'info', rounds: rounds.length }
 }
-async function pushDigest(hs) {
-  const d = digestInfo(hs)
+async function pushDigest(hs, pre) {
+  const d = pre || digestInfo(hs)
   await notify({ dir: P.home, title: d.title, text: d.text, level: d.level, event: 'digest', say: (s) => log('    notify: ' + s) }).catch(() => {})
   log('已推送 ' + d.title)
 }
+function runStartedAt() { try { const t = tms(readState(P.home).startedAt || 0); return t > 0 ? t : 0 } catch (e) { return 0 } }
 async function flushDueDigests() {
   if (!(WATCH && DIGEST)) return
   // 停机过久（夜间暂停、电脑关机、DSH 重启）时不要补发一串旧整点播报：只补最近 2 个整点，更早的直接跳过
@@ -669,8 +689,13 @@ async function flushDueDigests() {
     DIGEST_LAST = keepFrom
     saveDigestLast(DIGEST_LAST)
   }
+  const startAt = runStartedAt()   // 本次巡航启动时间；早于它的小时属于「停机期间」，不补发
   while (DIGEST_LAST + 3605000 <= Date.now()) {
-    await pushDigest(DIGEST_LAST)
+    const hs = DIGEST_LAST
+    const d = digestInfo(hs)
+    // 停机期间的小时不补发、不告警，只记日志；巡航整小时在跑却 0 轮，才算真异常照常播报
+    if (!d.rounds && startAt > hs) log('整点播报：跳过 ' + new Date(hs).getHours() + ' 点（停机期间 0 轮，不补发）')
+    else await pushDigest(hs, d)
     DIGEST_LAST += 3600000
     saveDigestLast(DIGEST_LAST)
   }
@@ -791,7 +816,9 @@ try {
   for (let i = 1; i <= MAX_ROUNDS; i++) {
     { const st = readState(P.home); if (st.mode !== 'running') { log('巡航状态=' + st.mode + '，巡航退出'); process.exit(0) } }
     const roundStart = Date.now()
-    log('=== 第 ' + i + '/' + MAX_ROUNDS + ' 轮 ' + new Date().toLocaleString('zh-CN') + (DRY ? ' [dry-run]' : '') + ' ===')
+    // 节点 :05（05–14 分启动的轮次）→ 回读上一小时定稿数据；其余节点照旧读当前小时
+    { const rmin = new Date().getMinutes(); PREV_ROUND = has('prev-hour') || (rmin >= 5 && rmin < 15) }   // --prev-hour：调试用，强制回读上一小时
+    log('=== 第 ' + i + '/' + MAX_ROUNDS + ' 轮 ' + new Date().toLocaleString('zh-CN') + (DRY ? ' [dry-run]' : '') + (PREV_ROUND ? ' [回读上小时]' : '') + ' ===')
     const recs = []
     for (const g of groups) {
       let rec

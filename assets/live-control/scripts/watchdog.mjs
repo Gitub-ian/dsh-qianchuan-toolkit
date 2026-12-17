@@ -103,11 +103,25 @@ function startSupervisor() {
   } catch (e) { log('拉起守夜进程失败：' + e.message); return 0 }
 }
 
+const MATERIAL = process.env.QC_MATERIAL || path.join(here, 'material-watch.mjs')
+// 拉素材巡航：暂停状态下不许拉（否则用户暂停了还在起进程）
+function startMaterial() {
+  if (pausedNow()) { log('巡航已暂停，不拉起素材巡航'); return 0 }
+  try {
+    const out = fs.openSync(P('material.out.log'), 'a')
+    const child = spawn(process.execPath, [MATERIAL], { stdio: ['ignore', out, out], env: { ...process.env, QC_HOME: HOME }, detached: true, windowsHide: true })
+    child.unref()
+    log('已重新拉起素材巡航 pid ' + child.pid)
+    return child.pid
+  } catch (e) { log('拉起素材巡航失败：' + e.message); return 0 }
+}
+
 async function check() {
   const now = Date.now()
   const hb = readJson('heartbeat.json')
   const supPid = readPid('supervisor.pid')
   const watchPid = readPid('watch.pid')
+  const matPid = readPid('material.pid')
   const issues = []
 
   if (!hb) issues.push({ kind: 'no-heartbeat', msg: '还没有心跳文件（巡航可能从未成功跑过一轮）' })
@@ -123,6 +137,16 @@ async function check() {
   }
   if (!alive(supPid)) issues.push({ kind: 'supervisor-dead', msg: '守夜进程不存在（supervisor.pid=' + (supPid || '无') + '）' })
   if (!alive(watchPid) && inWindow(now)) issues.push({ kind: 'watch-dead', msg: '巡航进程不存在（watch.pid=' + (watchPid || '无') + '）' })
+  // 素材巡航：进程在 + 心跳在（它每 30 分钟一轮，nextRound 到了还不见新心跳才算卡死）
+  {
+    const mhb = readJson('material-heartbeat.json')
+    const dueAt = mhb ? Number(mhb.nextRound ? new Date(mhb.nextRound).getTime() : 0) || 0 : 0
+    const ts = mhb ? new Date(mhb.ts).getTime() : 0
+    const stale = !mhb ? true : (dueAt ? now > dueAt + GRACE_MS : now - ts > 2 * 3600000)
+    if (inWindow(now) && (!alive(matPid) || stale)) {
+      issues.push({ kind: 'material-dead', msg: '素材巡航' + (!alive(matPid) ? '进程不存在（material.pid=' + (matPid || '无') + '）' : '心跳过期（最后 ' + new Date(ts).toLocaleString('zh-CN') + (dueAt ? '，应于 ' + new Date(dueAt).toLocaleString('zh-CN') + ' 前更新' : '') + '）') })
+    }
+  }
   const cdp = await cdpOk()
   if (!cdp) issues.push({ kind: 'cdp-down', msg: 'CDP 9222 连不上（Chrome 被关掉或未启动）' })
 
@@ -132,6 +156,7 @@ async function check() {
   if (issues.some((x) => x.kind === 'supervisor-dead')) { const pid = startSupervisor(); if (pid) fixed.push('守夜进程已重启（pid ' + pid + '）') }
   if (!cdp) fixed.push('请双击 start-qc.cmd 重新打开 Chrome 并登录千川')
   if (issues.some((x) => x.kind === 'watch-dead') && alive(supPid)) fixed.push('守夜进程会自动重拉巡航（最多 30 秒）')
+  if (issues.some((x) => x.kind === 'material-dead')) { const pid = startMaterial(); if (pid) fixed.push('素材巡航已重启（pid ' + pid + '）') }
 
   const title = '🚨【巡航看门狗】' + (issues.some((x) => x.kind === 'cdp-down' || x.kind === 'supervisor-dead') ? '巡航已中断' : '巡航可能卡住')
   const text = ['检查时间：' + new Date(now).toLocaleString('zh-CN'), ...issues.map((x) => '• ' + x.msg), ...(fixed.length ? ['', '已处理：', ...fixed.map((s) => '• ' + s)] : []), hb && hb.round ? '最后成功轮次：第 ' + hb.round + ' 轮（' + new Date(hb.ts).toLocaleString('zh-CN') + '）' : ''].filter(Boolean).join('\n')

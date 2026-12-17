@@ -29,7 +29,7 @@ export const paths = () => {
   }
 }
 
-const DEFAULT_HOURLY = { nodes: [15, 30, 45, 55], roiFloor: 2.4, minCost: 200, budget: 200, controlHours: 0.5, extraRoundAfterEndMinutes: 1 }
+const DEFAULT_HOURLY = { nodes: [5, 15, 30, 45, 55], roiFloor: 2.4, minCost: 200, budget: 200, controlHours: 0.5, extraRoundAfterEndMinutes: 1 }
 
 function readJson(p, dflt) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8')) } catch (e) { return dflt }
@@ -188,7 +188,7 @@ export function judgeHourly(target, hour, rule, now = new Date()) {
 function round2(n) { return Math.round(n * 100) / 100 }
 
 export function nextNodeTime(nodes, from = new Date()) {
-  const list = (nodes && nodes.length ? nodes : [15, 30, 45, 55]).map(Number).filter((n) => n >= 0 && n <= 59).sort((a, b) => a - b)
+  const list = (nodes && nodes.length ? nodes : [5, 15, 30, 45, 55]).map(Number).filter((n) => n >= 0 && n <= 59).sort((a, b) => a - b)
   const base = new Date(from.getTime()); base.setSeconds(0, 0)
   for (let add = 0; add <= 60; add++) {
     const t = new Date(base.getTime() + add * 60_000)
