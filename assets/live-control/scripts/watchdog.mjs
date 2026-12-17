@@ -116,8 +116,16 @@ function startMaterial() {
   } catch (e) { log('拉起素材巡航失败：' + e.message); return 0 }
 }
 
+// 重启宽限：守夜刚（重新）拉起时，巡航/素材子进程要几秒才写 pid、心跳还是上一代的，
+// 这几十秒内不报「进程不存在 / 心跳过期」，否则每次重启都推一条误报 + 一条已恢复。
+const RESTART_GRACE_MS = 120000
+function supervisorStartedRecently(now) {
+  try { return now - fs.statSync(P('supervisor.pid')).mtimeMs < RESTART_GRACE_MS } catch (e) { return false }
+}
+
 async function check() {
   const now = Date.now()
+  const warming = supervisorStartedRecently(now)
   const hb = readJson('heartbeat.json')
   const supPid = readPid('supervisor.pid')
   const watchPid = readPid('watch.pid')
@@ -133,17 +141,17 @@ async function check() {
     // 优先用 nextRound（真正的下一轮）；nextAt 可能只是「醒来发整点播报」的时刻，会正常过期
     const dueAt = Number(hb.nextRound || 0) || Number(hb.nextAt || 0) || 0
     const overdue = dueAt ? now > dueAt + GRACE_MS : age > STALE_MS
-    if (overdue) issues.push({ kind: 'heartbeat-stale', msg: (dueAt ? '已过下一轮时间 ' + Math.round((now - dueAt) / 60000) + ' 分钟仍未出现新心跳' : '心跳停止 ' + Math.round(age / 60000) + ' 分钟') + '（最后 ' + new Date(hb.ts).toLocaleString('zh-CN') + '，第 ' + (hb.round || '?') + ' 轮' + (dueAt ? '，应于 ' + new Date(dueAt).toLocaleString('zh-CN') + ' 有新心跳' : '') + '）' })
+    if (overdue && !warming) issues.push({ kind: 'heartbeat-stale', msg: (dueAt ? '已过下一轮时间 ' + Math.round((now - dueAt) / 60000) + ' 分钟仍未出现新心跳' : '心跳停止 ' + Math.round(age / 60000) + ' 分钟') + '（最后 ' + new Date(hb.ts).toLocaleString('zh-CN') + '，第 ' + (hb.round || '?') + ' 轮' + (dueAt ? '，应于 ' + new Date(dueAt).toLocaleString('zh-CN') + ' 有新心跳' : '') + '）' })
   }
   if (!alive(supPid)) issues.push({ kind: 'supervisor-dead', msg: '守夜进程不存在（supervisor.pid=' + (supPid || '无') + '）' })
-  if (!alive(watchPid) && inWindow(now)) issues.push({ kind: 'watch-dead', msg: '巡航进程不存在（watch.pid=' + (watchPid || '无') + '）' })
+  if (!alive(watchPid) && inWindow(now) && !warming) issues.push({ kind: 'watch-dead', msg: '巡航进程不存在（watch.pid=' + (watchPid || '无') + '）' })
   // 素材巡航：进程在 + 心跳在（它每 30 分钟一轮，nextRound 到了还不见新心跳才算卡死）
   {
     const mhb = readJson('material-heartbeat.json')
     const dueAt = mhb ? Number(mhb.nextRound ? new Date(mhb.nextRound).getTime() : 0) || 0 : 0
     const ts = mhb ? new Date(mhb.ts).getTime() : 0
     const stale = !mhb ? true : (dueAt ? now > dueAt + GRACE_MS : now - ts > 2 * 3600000)
-    if (inWindow(now) && (!alive(matPid) || stale)) {
+    if (inWindow(now) && (!alive(matPid) || stale) && !warming) {
       issues.push({ kind: 'material-dead', msg: '素材巡航' + (!alive(matPid) ? '进程不存在（material.pid=' + (matPid || '无') + '）' : '心跳过期（最后 ' + new Date(ts).toLocaleString('zh-CN') + (dueAt ? '，应于 ' + new Date(dueAt).toLocaleString('zh-CN') + ' 前更新' : '') + '）') })
     }
   }

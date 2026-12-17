@@ -119,6 +119,8 @@ node scripts/hourly.mjs --watch --max-rounds 8 --stage-timeout 90 --round-timeou
 
 配置文件 `<数据目录>/notify.json`（示例见 `docs/notify.sample.json`），通道：file / webhook（企业微信、飞书、钉钉、Server酱、PushPlus、Bark）/ QQ 官方机器人 / OneBot（NapCat）。配了就发，没配就只写本地 jsonl。
 
+**日志核对容错（1.1.63+）**：提交成功后首次读不到错的控量日志行时，先关掉该账号标签页重新打开再读一遍，第二遍仍不过才推「日志核对不一致」。
+
 **只在这 5 种情况推送**：提交失败、日志核对不一致、账号或页面多次失败、读数据失败、同名抖音号跨账号歧义。控量成功、轮空、未开播、ROI 达标、没花钱——全部静默。同一事件默认 30 分钟内只发一次（歧义 6 小时）。
 
 素材数据巡航的通知是独立事件 `material`：命中低效素材才推（一条汇总 + 截图），0 命中静默；它与控量通知互不替代。

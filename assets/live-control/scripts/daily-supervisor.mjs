@@ -77,15 +77,27 @@ function pausedNow() {
   const st = readState(HOME)
   return st.mode !== 'running' ? st : null
 }
+let wdPid = 0                       // 本进程刚拉起的看门狗（pid 文件落下前防重复拉起）
+function pidAlive(pid) {
+  if (!pid) return false
+  try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' }
+}
 function ensureWatchdog() {
   if (pausedNow()) return
   if (!fs.existsSync(WATCHDOG)) return
   if (watchdogAlive()) return
+  if (pidAlive(wdPid)) return          // 上一次拉起的还没写 pid 文件，别再拉一个
   try {
     const out = fs.openSync(path.join(HOME, 'watchdog.out.log'), 'a')
-    const c = spawn(process.execPath, [WATCHDOG, '--start', START, '--end', END], { stdio: ['ignore', out, out], env: { ...process.env, QC_HOME: HOME }, windowsHide: true })
+    const c = spawn(process.execPath, [WATCHDOG, '--start', START, '--end', END], { stdio: ['ignore', out, out], env: { ...process.env, QC_HOME: HOME }, detached: true, windowsHide: true })
+    c.unref()
+    wdPid = c.pid
     log('看门狗已拉起 pid ' + c.pid)
-    c.on('exit', (code) => log('看门狗退出（退出码 ' + code + '），2 分钟后会重新拉起'))
+    c.on('exit', (code) => {
+      if (wdPid === c.pid) wdPid = 0
+      if (code === 4) return           // 已有看门狗在跑：属于正常去重，另一个实例继续值守，不排重拉
+      log('看门狗退出（退出码 ' + code + '），2 分钟后会重新拉起')
+    })
   } catch (e) { log('拉起看门狗失败：' + e.message) }
 }
 
@@ -98,14 +110,18 @@ function materialAlive() {
     return true
   } catch (e) { return e.code === 'EPERM' }
 }
+let matPid = 0
 function ensureMaterial() {
   if (pausedNow()) return
   if (!fs.existsSync(MATERIAL)) return
   if (materialAlive()) return
+  if (pidAlive(matPid)) return
   try {
     const out = fs.openSync(path.join(HOME, 'material.out.log'), 'a')
     const c = spawn(process.execPath, [MATERIAL], { stdio: ['ignore', out, out], env: { ...process.env, QC_HOME: HOME }, detached: true, windowsHide: true })
     c.unref()
+    matPid = c.pid
+    c.on('exit', () => { if (matPid === c.pid) matPid = 0 })
     log('素材巡航已拉起 pid ' + c.pid)
   } catch (e) { log('拉起素材巡航失败：' + e.message) }
 }
@@ -190,6 +206,11 @@ for (;;) {
   if (code === 0) {                      // 正常退出（例如跑满 --max-rounds）且还在窗口内：稍等再起，避免空转
     log('正常退出但仍在窗口内，60 秒后重新启动巡航')
     await sleep(60000)
+    continue
+  }
+  if (code === 4) {                      // 巡航锁被另一个 watch 占着：正常去重，不要再叠一个进程
+    log('巡航已在运行（退出码 4），本进程不再叠加，120 秒后复查')
+    await sleep(120000)
     continue
   }
   const hex = '0x' + (code >>> 0).toString(16).toUpperCase()

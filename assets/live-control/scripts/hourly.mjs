@@ -12,7 +12,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { sleep } from './cdp-lib.mjs'
+import { sleep, closeTab } from './cdp-lib.mjs'
 import { expr, setExprVariant } from './expr-util.mjs'
 import { runControl } from './control-lib.mjs'
 import { ensureAccount, ensureTabFor, listUrl, detailUrl } from './account-lib.mjs'
@@ -390,6 +390,28 @@ async function verifyLog(page, acct, o) {
   return { ms: Date.now() - t0, verified: checks.budget && checks.hours && checks.time, checks, row, rows: rows.slice(0, 3), detail: JSON.parse(head) }
 }
 
+// 日志核对容错（2026-12-17 用户定）：提交成功后首次读不到那条控量记录时，不立刻判不一致，
+// 而是把该账号的标签页关掉重开（单纯 F5 刷新清不掉残留），再核对一次；第二遍仍不过才告警。
+async function verifyLogWithRetry(page, acct, o) {
+  let v = await verifyLog(page, acct, o)
+  if (v.verified) return { v, page }
+  const firstErr = v.err || 'checks-failed'
+  log('      日志核对未通过（' + firstErr + '，' + v.ms + 'ms），关闭标签页重开后再核对一次…')
+  const t0 = Date.now()
+  pageByKey.delete(acct.key)
+  const oldId = page && page.id
+  if (oldId) await closeTab(oldId).catch(() => {})
+  await sleep(1200)
+  let fresh = null
+  try { fresh = await ensureTabFor(acct, (m) => log('        ' + m)) } catch (e) { log('        重开标签页失败：' + e.message) }
+  if (!fresh) { v.retry = { tried: true, ok: false, err: 'tab-reopen-failed' }; return { v, page } }
+  pageByKey.set(acct.key, fresh)
+  const v2 = await verifyLog(fresh, acct, o)
+  v2.retry = { tried: true, ok: v2.verified, firstErr, firstMs: v.ms, reopenMs: Date.now() - t0 }
+  log('      重试核对：' + (v2.verified ? '通过（' + v2.ms + 'ms）' : '仍未通过（' + (v2.err || 'checks-failed') + '）'))
+  return { v: v2, page: fresh }
+}
+
 // ---------- 当前页面判定 ----------
 // 绝不能用 page.url：那是连接时的快照，导航之后仍返回旧值。
 // 2026-11-20 16:15 事故就是它：读完日志导航回列表时 page.url 还写着列表页，
@@ -570,7 +592,7 @@ async function executeAccount(group, rec) {
   }
 
   log('  [' + acct.key + '|' + rec.entryLabel + '] 回到账号标签页准备提交…')
-  const page = await pageFor(acct).catch((e) => null)
+  let page = await pageFor(acct).catch((e) => null)
   const acc = page ? await withTimeout(ensureAccount(page, acct, (m) => log('    ' + m)), STAGE_MS, '确认账号').catch((e) => ({ ok: false, err: e.message })) : { ok: false, err: 'tab-lost' }
   if (!acc || !acc.ok) {
     for (const d of todo) { d.exec = { ok: false, code: 'account-not-ready' }; rec.done.push(d) }
@@ -584,14 +606,16 @@ async function executeAccount(group, rec) {
     const at = { ts: new Date().toISOString(), account: acct.key, entry: acct.entry, aavid: acct.aavid, target: dr.target, aweme: dr.aweme, adId: dr.adId, budget: dr.decision.budget, hours: 0.5, hour: dr.hour, ok: !!r.ok, dryRun: false, code: r.code, stage: r.stage, submittedAt: r.submittedAt, dialogGone: r.dialogGone, clickedAt: r.clickedAt ? { how: r.clickedAt.how, x: r.clickedAt.x, y: r.clickedAt.y } : null, rowMode: r.rowMode, retried: r.retried ? { how: r.retried.how, x: r.retried.x, y: r.retried.y } : null }
     if (r.ok) {
       failStreak.delete(dr.target)
-      const v = await verifyLog(page, acct, { adId: dr.adId, budget: at.budget, hours: 0.5, submittedAt: r.submittedAt })
+      const vr = await verifyLogWithRetry(page, acct, { adId: dr.adId, budget: at.budget, hours: 0.5, submittedAt: r.submittedAt })
+      const v = vr.v; if (vr.page) page = vr.page
       at.logVerified = v.verified; at.logCheck = v.checks || { err: v.err }; at.logMs = v.ms
-      rec.stageMs.verifyMs = (rec.stageMs.verifyMs || 0) + v.ms
+      if (v.retry) at.logRetry = v.retry
+      rec.stageMs.verifyMs = (rec.stageMs.verifyMs || 0) + v.ms + ((v.retry && v.retry.reopenMs) || 0)
       if (v.row) at.logRow = v.row
       if (!v.verified) {
         await alert('log-mismatch', at.target, '千川控量：提交成功但日志核对不一致',
           [acct.name + ' / ' + dr.aweme + '（' + rec.entryLabel + '）', '预算 ' + at.budget + ' 元 / 0.5 小时，提交时刻 ' + at.submittedAt,
-            '日志核对未通过：' + JSON.stringify(at.logCheck), at.logRow ? '日志行：' + JSON.stringify(at.logRow).slice(0, 300) : '（没找到日志行）'].join('\n'))
+            '日志核对未通过（已关闭标签页重开重试' + (at.logRetry && at.logRetry.tried ? '：' + (at.logRetry.ok ? '第二次通过' : '第二次仍失败') : '') + '）：' + JSON.stringify(at.logCheck), at.logRow ? '日志行：' + JSON.stringify(at.logRow).slice(0, 300) : '（没找到日志行）'].join('\n'))
       }
     } else {
       // 判定该控却没提交成功：不能就这么等到下一个 10 分钟节点（09:45 事故的教训）
@@ -615,7 +639,7 @@ async function executeAccount(group, rec) {
           retryNote].filter(Boolean).join('\n'))
     }
     jl(P.actions, at)
-    rec.done.push({ ...dr, exec: { ok: at.ok, code: at.code, logVerified: at.logVerified, logCheck: at.logCheck, retryAt: at.retryAt } })
+    rec.done.push({ ...dr, exec: { ok: at.ok, code: at.code, logVerified: at.logVerified, logCheck: at.logCheck, logRetry: at.logRetry || null, retryAt: at.retryAt } })
   }
 }
 
