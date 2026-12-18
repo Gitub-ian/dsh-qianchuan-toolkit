@@ -360,13 +360,15 @@ function parseLogTime(s) {
 // 读「日志」tab 必须两段式：点 tab 会让千川 SPA 换路由、销毁执行上下文，
 // 在同一个 evaluate 里等表格会卡到 CDP 超时（2026-12-01 13:42 乘方 no-log-rows 就是这么来的）。
 async function readLogRows(page) {
-  const ok = (v) => { try { return (JSON.parse(v).rows || []).length > 0 } catch (e) { return false } }
+  // 2026-12-18 修复（乘方）：必须先确认当前已经在「日志」页签、且读到的是日志表（hasOp），
+  // 否则详情页默认停在「数据」，那张 10 行数据表会被当日志读走 → 永远 no-control-log-row。
+  const ok = (v) => { try { const j = JSON.parse(v); return !!(j && j.hasOp && (j.rows || []).length > 0) } catch (e) { return false } }
   for (let attempt = 1; attempt <= 2; attempt++) {
     const pre = await pollEval(page, expr('log-rows.js'), ok, 1200).catch(() => null)
     if (pre) return pre
     await page.eval(expr('log-tab-click.js')).catch(() => {})
-    await sleep(1800)
-    const post = await pollEval(page, expr('log-rows.js'), ok, 5000).catch(() => null)
+    // 点页签后 SPA 换路由，日志表渲染慢（实测约 3 秒才出行），给足 8 秒轮询
+    const post = await pollEval(page, expr('log-rows.js'), ok, 8000).catch(() => null)
     if (post) return post
   }
   return null

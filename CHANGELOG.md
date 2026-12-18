@@ -1,5 +1,51 @@
 # 更新日志
 
+## 1.1.69
+
+- **定点补素材改为「计划级执行 + 末轮统一重试」，去掉加号后的 90 秒同步等待（用户 2026-12-18 m26897 拍板）**。用户原话：「加号后素材就会有，有就是有，没有就是没有，没成功的最后统一重试」。旧行为：每加完一批号要等 `QC_SYNC_WAIT` 90 秒；同一计划会被拆成多组反复进出；素材未就绪直接判死、不重试。
+  - **执行单位＝计划**：`align-add.mjs queue` 新增计划级队列 `align/apply-queue-plan.tsv`（`plan / aavid / name / accts / addAccts / rows`，`--plan-out=` 可覆盖），明细 `align/apply-queue.tsv` 保持不变供 `record`/`back`；`--limit` 现在限「计划数」；`--cmds` 改为按计划打印（gate → edit-plan `--names="A,B"` → newmat `--acct="A,B,C"` → 每号 record）。
+  - `align-add-apply.ps1` 重写为计划级：读计划级队列 → 台账 `qc/apply/added-<aavid>.tsv` 过滤已加号 → 有未加的才 `edit-plan run --names="A,B"`（判据 `save-done ok=true`）→ **不等同步**直接 `newmat apply --plan --acct="A,B,C" --force` → 逐号 `record`；任一非 `done` 该计划记 not-done。日志 `newmat/align-run-<计划>-p<轮>.log`、`newmat/addnum-<计划>-p<轮>.log`。
+  - **末轮统一重试**：pass1 全部计划 → `qc/apply/apply-fail-p1.tsv` → pass2 原样重试 → pass3 `reopen-tab.cjs` 后重试 → 仍失败 `APPLY-FAIL` exit 2。**素材未就绪（nomat）现在也进重试**（1.1.68 是不重试）。
+  - `align-add.mjs record` 两处判据修正：① 一次 newmat 跑多号时日志有多段，新增 `sliceAcctLog()` 只解析自己那段（按 `ACCT-FILTER want=<号>` 分段，原来取整份第一个 `ACCT-READ/ACCT-SEL`，同计划多号会串号、他号 `found=0` 还会误判「待核」）；② 刚提交完素材库快照可能没落盘（`clicked>0` 却复核不到），改为最多重读 3 次 × 2 秒（`RECORD-REREAD k old -> new`），修 12-18 run11「土豆不吐皮🥔686 已勾上却被判失败」。
+  - `align-add-apply.sh` 同步镜像同一逻辑（仅供有 bash 的机器）。
+  - 文档：手册 6.4 第 3 步、7.1、7.4、6.5 说明；`references/08-定点补素材.md` 第 4 节与状态表；`package.json` 1.1.69。
+  - 验证：`node --check align-add.mjs` rc=0；PS 解析器 `PARSE-ERR=0`；切片单测 7 项全过（`TEST-SLICE fail=0`，甲/乙/丙三段互不串）。
+## 1.1.68
+
+- **定点补素材执行器（用户 2026-12-18 拍板 B + 两态 + 重载重搜）**：`align-add.mjs queue` 判定出「唯一确定加号目标」的行（note 含「自动加号」或「需先编辑计划加号」），原来只被标成「待补」，**从来没有谁真去加号**——12-18 下午 6 组因此每个都 `WAIT-DRAWER`/`ACCT-FILTER found=0` 空转。现在：
+  - `align-add.mjs queue` 队列 TSV 增第 6 列 `needAdd`（1=需先加号）；`--cmds` 对这些行多打印一条 `edit-plan.mjs run <aavid> <计划ID> --names="<号>"`。
+  - 新增 `scripts/align-add-apply.ps1`（Windows 执行器，替代不可用的 .sh）：逐组 `edit-plan run`（判据 `save-done ok=true`）→ 等 `QC_SYNC_WAIT`（默认 90s，等素材同步）→ `newmat apply --plan --acct --force` → `record`。**两态**：成功→下一条；失败→记录并继续，全批跑完只重试失败组（pass2 原样、pass3 `reopen-tab.cjs` 只重试该条，仍失败 `APPLY-FAIL`）。
+  - `align-add.mjs record` 新增 `RECORD-CODE done|nomat|fail`（ASCII，供 .ps1 判定）；`nomat`（cards=0 素材未就绪）不重试，只回表标记。
+  - `scripts/align-add-apply.sh` 同步重写（同两态 + 三轮重试 + needAdd 列 + `RECORD-CODE`），仅供有 bash 的机器。
+  - `newmat.mjs` 搜索：两次 `SEARCH-MISS` 后先 `reloadList()` 重搜一次（`SEARCH-RELOAD` / `SEARCH-RELOAD-OK`），仍 miss 才 `SEARCH-MISS-FINAL` + PLAN-ERR——减少「标签页一脏就整批失败」。
+  - 文档：手册 6.4 第 3 步改为执行器命令（保留 `queue --cmds` 排查用）、7.1 增「执行器自动加号」、7.2 note、7.4 改为执行器 3 轮重试、12.4 命令表增执行器行、故障速查 `SPAWN-FAIL` 行；`SKILL.md` 命令块与执行规则；`references/08-定点补素材.md` 第 4 节；`cmdtable.mjs` 本机替代表改指向 `.ps1`。
+- 验证：`node --check newmat.mjs / align-add.mjs / cmdtable.mjs` rc=0，PS 解析器 `PS-OK`；`queue --cmds` 实测「CMDS 共 8 组（其中需先加号 1 组）」且输出 `edit-plan.mjs run … --names="团团77"`；队列第 6 列 `1` 只出现在团团77 组。
+## 1.1.66
+
+- `scripts/batch-copy.mjs`（新增，用户 2026-12-18 12:02「现在做」）：`batch-copy.sh` 的 **node 版**——本机 Windows 没有 bash，`.sh` 整条跑不了。参数、退出码、状态目录、日志行与原脚本一一对应：capture → confirm → delete → all（素材仍按默认白名单），常规模式出确认图后 exit 10 等用户回「确认删除」，`--approved=TOKEN` 续跑当前这条，`--auto` 免确认并逐条推 QQ/企业微信，`--dry` 只 capture 验队列；`failed.txt` / `.done` / `.token` / `results.tsv` 格式不变。
+- 与 shell 版只有两处差别：子进程用 `process.execPath`（不再需要 find_node），队列用 `fs.readFileSync` 整读（不存在 1.1.23 那个「node 子进程吃掉 stdin、批量只跑 1 条」的坑）。
+- `cmdtable.mjs`「本机替代」表 batch-copy.sh 那行改成直接给 `node scripts/batch-copy.mjs` 用法；手册 3.6 / 12.1、`SKILL.md` 两处命令模板从 `bash` 改 `node`。
+- 验证：`node --check` rc=0；`--dry` 实跑一条在投计划（capture 出 SUMMARY、状态目录生成、不删不建）。
+## 1.1.65
+
+- **C 路线落地（用户 2026-12-18 拍板：不写嵌套调度器、不装 bash，改「文档 + 逐条命令」）**。原因：本机 Windows 无 bash（`Get-Command bash` 为空，Git/System32/msys64 路径均不存在），`flow.sh`（288 行）与 `align-add-apply.sh`（29 行）两个调度薄壳整条不可用；底层 node 脚本全部正常。
+- `scripts/heartbeat.mjs`（新增，替代 `heartbeat.sh`）：同功能 node 版——每 N 秒打 `HEARTBEAT size= idle=`，日志超过间隔没增长打 `HEARTBEAT-STALE`；常驻循环，任务结束 kill。
+- `align-add.mjs queue --cmds`（新增）：只**打印**这一批要跑的 3 条命令（`gate` / `newmat apply --plan --acct --force` / `record`），不执行、不起子进程、零授权；原有 `QUEUE-JSON` 行与 5 列 TSV 格式不变（`align-add-apply.sh:15/:18` 仍可解析）。
+- `align-add.mjs gate --step=report|queue|apply|record|back`（新增，步骤闸门）：每步执行前校验上一步产物（判定 JSON / 执行清单 / 状态文件），缺失或为空 → `GATE-FAIL …（R-GATE-MISSING）` exit 5，防「漏 record/back → 回传表空」。
+- `newmat.mjs`：点名 `--plan=` 但**没带** `--acct=` 时，先读本轮未完成清单 `newmat/partial-<aavid>.json`，只补上次没补上的号（`ACCT-FROM-PARTIAL`）；清单里没记到具体号或没有清单 → 按全量号扫，并先打 `ACCT-SCAN-ALL … 无号表，本次全扫`（用户 2026-12-18：号表只来自本轮记录，不许去素材库反推；素材库只用于补完复核 `sel`）。
+- 文档 7 处 `bash` 命令模板改 `node` 逐条：手册 `:704-705`、`:712-716`（6.5 标题标注「仅限有 bash」）、`:1020`、`:1023`、`:1037`；`SKILL.md:599/:601/:608`；`references/08-定点补素材.md:56-58`。
+- 验证：`node --check` 三个脚本；`queue --cmds` 打印清单；`gate` 缺产物 exit 5；`cmdtable.mjs` 重生成命令表。
+## 1.1.64
+
+- `newmat.mjs`：**断点只记「真补完」+ 点名不受断点限制 + 本轮末尾定向重补**（用户 2026-12-18 批准）。
+  - 原来只要计划跑完就写 `state-<aavid>.json` 的 done（哪怕有卡点不动、被 195 截断），下次一律 `SKIP`；手册又让「单条失败用 `--plan` 重试」，两条互斥，手动重试永远空转（这个坑从 1.0.35 就在，`flow.sh` 内部一直用 `--force` 绕开）。
+  - 现在：`done` 只在「号全读过 + 候选全勾上 + 没被 `SUBMIT_AT` 截断 + 提交成功」时写；否则打 `PARTIAL <id> reasons=cap|failed|tab|short|noselect` 并进本轮重补清单。
+  - `--plan=` 显式点名时不断点跳过（`!ONE` 才 `SKIP`）；手动重试不再需要 `--force`。
+  - 整轮跑完自动对 `PARTIAL` 清单做**定向重补，最多 2 遍**（`RETRY-PASS/OK/PARTIAL/STUCK`），每遍只跑清单里的计划 × 失败号（新增 `scanPlan(plan, onlyAccts)` + `ACCT-FILTER-PARTIAL`），一遍零进展即退出；2 遍后仍不行打 `PARTIAL-NEED` + 写 `newmat/partial-<aavid>.json`，报用户等定点补，**不自动再跑全量**。
+  - 新日志：`PARTIAL` / `RETRY-*` / `PARTIAL-NEED` / `PARTIAL-FILE` / `ROUND-DONE`；`DONE` 行加 `partial=N`。
+- 手册 `references/00-乘方操作手册.md`：4.4 断点规则、4.5 日志表、4.6 失败处置、4.7 收尾（四类数字）、0.4 A 分支、0.5 模板、原因码表、附录 A/C/D 全部同步；**5 分钟对话反馈升级为硬指标**（T4：只写日志不算，两次对话输出间隔 >10 分钟＝违规，同轮累计 2 次立即停手）。
+- 验证：`node --check newmat.mjs` rc=0；点名单条重试与断点记账、末尾重补逻辑见下一次实跑回执。
+
 ## 1.1.63
 
 - `hourly.mjs`：**日志核对加一次容错重试**。提交成功后首次读不到那条「新建 / 一键控量」记录（`no-control-log-row`、`no-log-rows`、或预算/时长/时间不符）时不再直接告警，而是**关掉该账号标签页重新打开**（单纯 F5 刷新清不掉残留），再读一遍日志；第二遍仍不过才推「提交成功但日志核对不一致」，文案标注「第二次仍失败」。日志留痕「日志核对未通过（…ms），关闭标签页重开后再核对一次…」/「重试核对：通过|仍未通过」，`actions.jsonl` 增 `logRetry {tried, ok, firstErr, firstMs, reopenMs}`。（用户 2026-12-17 定：日志核对不成功就重新加载标签再看一次，只加一次容错）

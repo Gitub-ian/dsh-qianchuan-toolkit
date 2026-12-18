@@ -15,7 +15,7 @@
 
 | 功能 | 用户怎么说 | 主脚本 | 看哪一节 |
 |---|---|---|---|
-| 计划复制 | 复制这条计划 / 重建计划 / 改 ROI 后复制 / 批量复制 | `copy.mjs`（search/confirm/delete/all/materials）、`batch-copy.sh` | 第 2 节「六阶段流程」 |
+| 计划复制 | 复制这条计划 / 重建计划 / 改 ROI 后复制 / 批量复制 | `copy.mjs`（search/confirm/delete/all/materials）、`batch-copy.mjs` | 第 2 节「六阶段流程」 |
 | 补素材 | 新素材添加 / 把新发布的视频补进在投计划 | `newmat.mjs scan\|apply` | 「新发布素材自动加投」 |
 | 素材核对 | 这条视频加了没 / 对齐表查一下 / 素材有没有漏加 | `align.mjs` + `db.mjs`（读素材库表单） | 「素材核对」 |
 | 定点补素材 | 按这张表补素材 / 定点补素材 / 对齐表里有几条没加，补一下 | `align-add.mjs`（report\|plan\|apply\|back） | 「定点补素材」 |
@@ -477,7 +477,7 @@ node scripts/pick-all.mjs "抖音号名1,抖音号名2,...,抖音号名N"
 | `scripts/start-qc.cmd` | 双击启动调试浏览器（9222 + `%USERPROFILE%\qc-chrome`，巡航实例） |
 | `scripts/start-qc-copy.cmd` | 双击启动**复制专用**调试浏览器（9223 + `%USERPROFILE%\qc-chrome-copy`，与巡航实例物理隔离；首次需单独登录千川） |
 | `scripts/newmat.mjs` | 投放中计划「达人新发布素材」自动加投：近 N 天未勾选的素材逐号补进计划（`scan` 只读 / `apply` 提交，1.0.35+） |
-| `scripts/batch-copy.sh` | 一条一条依次复制：队列文件逐条 capture → confirm → delete → all（素材按默认白名单模式）；常规模式每条等用户确认，`--auto` 批量模式免确认并逐条推 QQ/企业微信 |
+| `scripts/batch-copy.mjs` | 一条一条依次复制：队列文件逐条 capture → confirm → delete → all（素材按默认白名单模式）；常规模式每条等用户确认，`--auto` 批量模式免确认并逐条推 QQ/企业微信 |
 | `scripts/matlib-xlsx.mjs` | 把 `align/matlib/plan-*.json` 导成「素材库表单」xlsx（素材明细 / 计划汇总 / 说明），补素材后跑一次即同步（1.1.0+） |
 | `scripts/snapshot.mjs` | 只读快照：遍历账户「投放中」计划，逐页读素材卡片 → `align/snapshots/snap-<时间>.jsonl`（不勾选、不提交） |
 | `scripts/snap2records.mjs` | 快照 JSONL → `align/snap-records/records-*.csv`，供 `db.mjs` 并入在投素材库 |
@@ -532,14 +532,14 @@ node scripts/copy.mjs all     1860422794525708 qc/params-1880459534529783.json
 - 提交时必须停在**有勾选的账号 tab** 上点「确定」（停在没勾选的号，确定按钮点不动）；点完「确定」即完成，不再核对、不截图。
 - 记录：`$QC_WORKDIR/newmat/records-<aavid>.csv` + `run-*.log` + `state-<aavid>.json`（断点续跑，`--force` 重来）。
 
-## 一条一条依次复制（batch-copy.sh，1.0.44+）
+## 一条一条依次复制（batch-copy.mjs，1.1.66 起；.sh 版同参数，留给有 bash 的机器）
 
 - 触发：用户给多个计划 ID 要求「依次复制」。**常规模式**每条出确认图后停下等用户回「确认删除」；用户说「批量复制」时用 `--auto`（免人工确认，但删除仍走 confirm 确认单 + delete 唯一行校验，每条成功推 QQ + 企业微信）。
 - 队列文件每行：`计划ID [后缀] [ROI]`，`#` 开头为注释；后缀缺省=当天 MMDD。
 - 三步命令：
-  - 常规：`bash scripts/batch-copy.sh <aavid> <queue.txt>` → 出第 1 条确认图后退出码 10，并打印续跑命令；
-  - 续跑：`bash scripts/batch-copy.sh <aavid> <queue.txt> --approved=<TOKEN>` → 删 → 建 → 加素材，然后自动进入下一条并再次停下等确认；
-  - 批量：`bash scripts/batch-copy.sh <aavid> <queue.txt> --auto`
+  - 常规：`node scripts/batch-copy.mjs <aavid> <queue.txt>` → 出第 1 条确认图后退出码 10，并打印续跑命令；
+  - 续跑：`node scripts/batch-copy.mjs <aavid> <queue.txt> --approved=<TOKEN>` → 删 → 建 → 加素材，然后自动进入下一条并再次停下等确认；
+  - 批量：`node scripts/batch-copy.mjs <aavid> <queue.txt> --auto`
 - 口径跟原计划：`capture.mjs` 写 `params.metric`（读列表行「退款优化周期」），batch 据此设 `QC_METRIC=1h`，否则默认 24小时。
 - 状态目录 `$QC_WORKDIR/qc/batch/<队列名>/`：`<计划ID>.log` / `.token` / `.done`、`results.tsv`、`failed.txt`；已 done 的跳过，失败停在当条（`BATCH-FAIL`）不跳过。
 - `all` 若因「按名搜断行」中断但日志已有 `new-plan`，batch 自动补跑 `materials`，以 `materials-applied ok` 为准。
@@ -594,18 +594,22 @@ node scripts/matlib-xlsx.mjs --out=xxx.xlsx  # 指定输出
 用户丢一张「素材上传对齐表」（带货产品 / 负责人 / 达人昵称 / 抖音分享短链），回他一张带「处理情况」的回传表。四步，只有 `apply` 动页面：
 
 ```bash
+# 判据（不动页面）
 node scripts/align-add.mjs report "<对齐表.xlsx>" [--no-fetch]
 node scripts/align-add.mjs plan "<对齐表.xlsx>"
-bash scripts/align-add-apply.sh "<对齐表.xlsx>" [--only=行号] [--limit=N]   # 推荐
-node scripts/align-add.mjs apply "<对齐表.xlsx>" [--only=行号] [--limit=N]  # 仅当环境允许 spawn 子进程
-bash scripts/flow.sh "<对齐表.xlsx>" [--only=行号] [--limit=N] [--force]   # 一条命令：加号 → 定点补素材 → 回传表
+
+# 执行（动页面）——推荐：执行器一条命令跑完整批（1.1.69 执行单位＝计划：加号+补素材一次进出，不等同步）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/align-add-apply.ps1 "<对齐表.xlsx>" [-Only=2,3] [-Limit=N] [-Dry]
+bash scripts/align-add-apply.sh "<对齐表.xlsx>" [--only=2,3] [--limit=N]    # 有 bash 的机器
+
+# 回传表（原表不动，状态写进「处理情况」列）
 node scripts/align-add.mjs back "align/定点补素材-判定-<日期>.json"
 ```
 
 - **回传表只加列，不动原表**：以用户给的对齐表为底，列名/列顺序/行顺序一律不改，只在末尾追加「目标计划ID / 目标计划名 / 抖音号 / 视频ID / 说明-证据 / 处理时间」；原表有「处理情况」列就把状态写进那一列。
 - **定位按「商品 × 抖音号」**，不按「商品 × 负责人最新」（后者 12-10 实测取错 7 条计划，全 `ACCT-MISS`）。
 - 判据与 `copy.mjs` / `newmat.mjs` 同一套（`selrule.mjs`）：黑名单永不勾，其余按用户给的表补。
-- **执行统一用 `bash scripts/align-add-apply.sh`**：`align-add.mjs apply` 内部用 `spawnSync` 起 `newmat.mjs` 子进程，DSH 沙箱下会直接 `EPERM`（表现为 `rc=null`、0 秒、没有任何日志），shell 脚本由 bash 逐条起 node 才跑得通、也无需提权。
+- **执行统一用执行器 `align-add-apply.ps1`（Windows）/`align-add-apply.sh`（bash），不要逐条手敲**：执行器按**计划**处理（1.1.69）——一个计划里需加的号一次 `edit-plan run --names="A,B"` 加完，**不等同步**立刻 `newmat apply --plan --acct="A,B,C" --force` 一次补完该计划所有号，再逐号 `record`，全部 `done` 才算该计划成功；失败/未就绪记录后继续。全批跑完统一重试未 done 的计划（含 `nomat`）：pass2 原样 → pass3 重开标签 → 仍失败 `APPLY-FAIL`。`align-add.mjs apply` 内部 `spawnSync` 在 DSH 沙箱会 `EPERM`（`rc=null`、0 秒、无日志），所以必须由外部执行器逐条起 node。排查时可用 `queue --cmds` 只看命令。
 - 一组一条、串行、真实鼠标点击；跑完回读素材库该 vid `sel===1` 才算已添加；状态写 `align/align-add-state.json`，可断点续跑。判定优先级：`ACCT-MISS` → 需加号；`cards=0` → 素材未就绪；有卡但目标 vid 不在该号卡列表 → 素材未就绪（不是「点不动」）；`clicked>0` 再以素材库复核覆盖。
 - 浏览器必须停在「计划视图 → 商品自选」；卡住先 `node qc/dev/reopen-tab.cjs` 关标签重开，不要改脚本。
 

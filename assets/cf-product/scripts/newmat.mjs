@@ -45,6 +45,21 @@ const CSVF = path.join(OUT, 'records-' + aavid + '.csv')
 if (!fs.existsSync(CSVF)) fs.writeFileSync(CSVF, '\uFEFF' + 'time,planId,planName,aweme,title,publishTime,mode' + String.fromCharCode(13) + String.fromCharCode(10))
 const csv = (o) => fs.appendFileSync(CSVF, [new Date().toISOString(), o.planId, o.planName, o.aweme, o.title, o.publishTime, mode].map((x) => '"' + String(x || '').split('"').join('""') + '"').join(',') + String.fromCharCode(13) + String.fromCharCode(10))
 
+// 1.1.65（用户 2026-12-18）：点名 --plan 但没带 --acct 时，先读本轮未完成清单 partial-<aavid>.json，
+// 只补上次没补上的号；没有清单才按全量号扫，并先打 ACCT-SCAN-ALL 让调用方一眼看见。
+if (mode === "apply" && ONE && !ACCT.size) {
+  const pf = path.join(OUT, "partial-" + aavid + ".json")
+  let used = false
+  try {
+    const pj = JSON.parse(fs.readFileSync(pf, "utf8"))
+    const hit = (pj.plans || []).find((x) => String(x.id) === String(ONE))
+    const accts = (hit && hit.accts) || []
+    if (!hit) logLine("ACCT-PARTIAL-MISS plan=" + ONE + " 清单里没有这条计划 → 本次按全量号扫")
+    else if (accts.length) { accts.forEach((n) => ACCT.add(String(n))); used = true; logLine("ACCT-FROM-PARTIAL plan=" + ONE + " accts=" + accts.length + " " + accts.join(",")) }
+    else logLine("ACCT-PARTIAL-EMPTY plan=" + ONE + " 清单里没记到具体号（reasons=" + ((hit.reasons || []).join("+")) + "）→ 本次按全量号扫")
+  } catch (e) { logLine("ACCT-NO-PARTIAL plan=" + ONE + " 无未完成清单 → 本次按全量号扫") }
+  if (!used) logLine("ACCT-SCAN-ALL plan=" + ONE + " 无号表，本次全扫该计划所有抖音号（要定点就带 --acct=号A,号B）")
+}
 const LIST_URL = 'https://qianchuan.jinritemai.com/overall-prom?aavid=' + aavid + '&campaignType=1&uniTab=ad&marGoal=1&uniVideoTab=1&overallPromViewTab=plan'
 const CARD = '.main-vmok-plugin-create-material-list-card-item'
 const NAV = '.main-vmok-plugin-tabs__nav-list'
@@ -75,20 +90,30 @@ async function openList() {
   await sleep(600)
 }
 
-const STATUSBOX = "(() => { const T = (s) => (s || '').replace(/[\\s]+/g, ' ').trim(); const ls = [...document.querySelectorAll('*')].filter((x) => { if (x.closest('tbody')) return false; const t = T(x.innerText); return t === '请筛选计划状态' || t === '投放中' }); if (!ls.length) return null; const leaf = ls[ls.length - 1]; const txt = T(leaf.innerText); let n = leaf; for (let i = 0; i < 5 && n; i++) { const r = n.getBoundingClientRect(); if (r.width > 120 && r.height > 18) return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), text: txt }; n = n.parentElement } const r2 = leaf.getBoundingClientRect(); return { x: Math.round(r2.x + r2.width / 2), y: Math.round(r2.y + r2.height / 2), text: txt } })()"
+// 1.1.67（用户 2026-12-18）：筛选项定位先滚进视口并校验命中——横幅常驻不靠关它，靠滚+校验规避
+const STATUSBOX = "(() => { const T = (s) => (s || '').replace(/[\\s]+/g, ' ').trim(); const ls = [...document.querySelectorAll('*')].filter((x) => { if (x.closest('tbody')) return false; const t = T(x.innerText); return t === '请筛选计划状态' || t === '投放中' || t === '已暂停' }); if (!ls.length) return null; const leaf = ls[ls.length - 1]; const txt = T(leaf.innerText); let n = leaf; for (let i = 0; i < 5 && n; i++) { const r = n.getBoundingClientRect(); if (r.width > 120 && r.height > 18) break; n = n.parentElement } if (!n) n = leaf; try { n.scrollIntoView({ block: 'center' }) } catch (e) {} const r2 = n.getBoundingClientRect(); const x = Math.round(r2.x + r2.width / 2), y = Math.round(r2.y + r2.height / 2); const e = document.elementFromPoint(x, y); const hit = !!e && (e === n || n.contains(e) || e.contains(n)); const cover = hit ? '' : (T((e && (e.innerText || e.textContent)) || '') || ((e && e.tagName) || 'none')); return { x: x, y: y, text: txt, hit: hit, cover: cover.slice(0, 60) } })()"
+// 1.1.67：下拉不再用 ArrowDown+Enter（对自定义下拉不可靠），改成点选项「投放中」，同样做命中校验
+const OPTION_FIND = "(() => { const T = (s) => (s || '').replace(/[\\s]+/g, ' ').trim(); const ls = [...document.querySelectorAll('*')].filter((x) => { if (x.closest('tbody')) return false; if (T(x.innerText) !== '投放中') return false; if (x.querySelector('*')) return false; const r = x.getBoundingClientRect(); return r.width > 8 && r.height > 8 && r.top >= 0 && r.bottom <= innerHeight }); if (!ls.length) return null; const n = ls[ls.length - 1]; const r = n.getBoundingClientRect(); const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2); const e = document.elementFromPoint(x, y); const hit = !!e && (e === n || n.contains(e) || e.contains(n)); return { x: x, y: y, hit: hit } })()"
 async function filterRunning() {
   for (let attempt = 1; attempt <= 2; attempt++) {
     const box = await page.eval(STATUSBOX, 20000)
     if (!box) throw new Error('找不到计划状态筛选框')
-    logLine('FILTER-CHIP attempt=' + attempt + ' chip=' + box.text)
+    logLine('FILTER-CHIP attempt=' + attempt + ' chip=' + box.text + ' hit=' + (box.hit ? 1 : 0) + (box.hit ? '' : ' cover=' + String(box.cover || '-').slice(0, 40)))
     if (box.text === '投放中') return
+    if (!box.hit) { await key('Escape', 27); await sleep(600); continue }
     await mouse(box.x, box.y)
-    await sleep(1100)
-    await key('ArrowDown', 40); await sleep(300)
-    await key('Enter', 13)
+    await sleep(900)
+    let picked = false
+    for (let i = 0; i < 8; i++) {
+      const op = await page.eval(OPTION_FIND, 20000)
+      if (op && op.hit) { await mouse(op.x, op.y); picked = true; break }
+      if (op) logLine('FILTER-OPT-cover attempt=' + attempt + ' i=' + i)
+      await sleep(300)
+    }
+    if (!picked) logLine('FILTER-OPT-miss attempt=' + attempt)
     let box2 = null
-    for (let i = 0; i < 10; i++) { await sleep(300); box2 = await page.eval(STATUSBOX, 20000); if (box2 && box2.text === '投放中') break }
-    logLine('FILTER-AFTER attempt=' + attempt + ' chip=' + (box2 ? box2.text : 'nochip'))
+    for (let i = 0; i < 12; i++) { await sleep(300); box2 = await page.eval(STATUSBOX, 20000); if (box2 && box2.text === '投放中') break }
+    logLine('FILTER-AFTER attempt=' + attempt + ' chip=' + (box2 ? box2.text : 'nochip') + ' picked=' + (picked ? 1 : 0))
     if (box2 && box2.text === '投放中') return
     await key('Escape', 27); await sleep(700)
   }
@@ -111,8 +136,9 @@ async function enumerate() {
     if (np === 'none' || np === 'disabled') break
     const pp = JSON.parse(np)
     await sleep(300)
-    const p2 = await page.eval("(() => { const b = document.querySelector('li.aurora-qc-pagination-next'); if (!b) return 'none'; const r = b.getBoundingClientRect(); return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }) })()")
+    const p2 = await page.eval("(() => { const b = document.querySelector('li.aurora-qc-pagination-next'); if (!b) return 'none'; try { b.scrollIntoView({ block: 'center' }) } catch (e) {} const r = b.getBoundingClientRect(); const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2); const e = document.elementFromPoint(x, y); const hit = !!e && (e === b || b.contains(e) || e.contains(b)); return JSON.stringify({ x: x, y: y, hit: hit, cover: hit ? '' : String(((e && (e.innerText || e.textContent)) || (e && e.tagName) || 'none')).replace(/\\s+/g, ' ').slice(0, 40) }) })()")
     const at = p2 === 'none' ? pp : JSON.parse(p2)
+    if (at.hit === false) { logLine('BLOCKED-BY ' + (at.cover || '?') + ' @page-next 翻页中止'); break }
     const sigBefore = JSON.stringify(await pageRows())
     await mouse(at.x, at.y)
     for (let k = 0; k < 24; k++) { await sleep(250); const rr = await pageRows(); if (rr.length && JSON.stringify(rr) !== sigBefore) break }
@@ -123,9 +149,31 @@ async function enumerate() {
 const SEARCH_INPUT = "(() => { const i = [...document.querySelectorAll('input')].find(x => (/回车搜索|计划名称|计划ID/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); return i ? 'ok' : 'noinput' })()"
 const searchFill = (v) => "(() => { const i = [...document.querySelectorAll('input')].find(x => (/回车搜索|计划名称|计划ID/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); if (!i) return 'noinput'; const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set; i.focus(); set.call(i, ''); i.dispatchEvent(new Event('input', { bubbles: true })); set.call(i, " + JSON.stringify(v) + "); i.dispatchEvent(new Event('input', { bubbles: true })); return 'ok' })()"
 const uniqRow = (p) => "(() => { const P = " + JSON.stringify(p) + "; const rs = [...document.querySelectorAll('tbody tr')].filter(r => { const t = r.innerText || ''; return /ID[:：]\\s*\\d{10,}/.test(t) && t.indexOf('每日预算') >= 0 && t.indexOf('素材ID') < 0 }); return rs.length === 1 && (rs[0].innerText || '').indexOf(P) >= 0 })()"
+// 1.1.67（用户 2026-12-18）：每组开始前先确认列表页干净——搜索框在视口内、且中心点真被搜索框命中；
+// 不干净（上次抽屉半开/遮罩残留/停在详情页）就 Esc+关抽屉最多 2 轮，仍脏直接重载列表页重建
+const LIST_STATE = "(() => { const T = (s) => (s || '').replace(/[\\s]+/g, ' ').trim(); const inp = [...document.querySelectorAll('input')].find(x => (/回车搜索|计划名称|计划ID/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); const out = { href: location.href, hasInput: !!inp, hit: false, cover: '', drawer: false }; if (!inp) return JSON.stringify(out); const r = inp.getBoundingClientRect(); if (r.width < 40 || r.height < 10 || r.bottom < 0 || r.top > innerHeight) { out.cover = 'input-out-of-view'; return JSON.stringify(out) } const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2); const e = document.elementFromPoint(x, y); out.hit = !!e && (e === inp || inp.contains(e) || e.contains(inp)); if (!out.hit) out.cover = (T((e && (e.innerText || e.textContent)) || '') || ((e && e.tagName) || 'none')).slice(0, 50); out.drawer = T(document.body.innerText).indexOf('保障历史') >= 0; return JSON.stringify(out) })()"
+async function listState() { try { return JSON.parse(await page.eval(LIST_STATE, 20000) || '{}') } catch (e) { return {} } }
+async function ensureListReady() {
+  for (let t = 1; t <= 2; t++) {
+    const st = await listState()
+    if (/overall-prom/.test(String(st.href || '')) && st.hasInput && st.hit) { logLine('LIST-READY reuse'); return true }
+    logLine('LIST-DIRTY t=' + t + ' href=' + String(st.href || '').slice(0, 70) + ' input=' + (st.hasInput ? 1 : 0) + ' hit=' + (st.hit ? 1 : 0) + ' drawer=' + (st.drawer ? 1 : 0) + ' cover=' + String(st.cover || '-').slice(0, 40))
+    if (st.drawer || st.hasInput) { try { await closeDrawer() } catch (e) {} }
+    try { await key('Escape', 27) } catch (e) {}
+    await sleep(800)
+  }
+  const st2 = await listState()
+  if (/overall-prom/.test(String(st2.href || '')) && st2.hasInput && st2.hit) { logLine('LIST-READY reuse(closed)'); return true }
+  logLine('LIST-READY reload')
+  await page.send('Page.navigate', { url: LIST_URL }, 25000)
+  await sleep(1500)
+  await waitJs("document.body.innerText.indexOf('计划视图') >= 0 || document.body.innerText.indexOf('商品自选') >= 0 || document.body.innerText.indexOf('全店托管') >= 0", 20000)
+  try { await ensureProductList(page, { log: logLine, sleep, shotPath: path.join(OUT, 'listtab-fail-' + Date.now() + '.png') }) } catch (e) { logLine('LIST-READY tabfail ' + String(e.message).slice(0, 80)) }
+  await sleep(600)
+  return true
+}
 async function ensureList() {
-  if (await page.eval(SEARCH_INPUT, 15000) === 'ok') { logLine('LIST-OK reuse'); return true }
-  try { await openList(); return true } catch (e) { logLine('LIST-FAIL ' + String(e.message).slice(0, 80)); return false }
+  try { return await ensureListReady() } catch (e) { logLine('LIST-FAIL ' + String(e.message).slice(0, 80)); return false }
 }
 async function ensurePlanView() {
   const ROWSD = "(() => { const rs = [...document.querySelectorAll('tbody tr')].filter(r => (r.innerText||'').indexOf('每日预算') >= 0); return rs.length > 0 })()"
@@ -150,12 +198,14 @@ const INPUT_VAL = "(() => { const i = [...document.querySelectorAll('input')].fi
 const INPUT_FOCUS = "(() => { const i = [...document.querySelectorAll('input')].find(x => (/输入计划名称|回车搜索/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); if (!i) return 'noinput'; i.focus(); return document.activeElement === i ? 'focused' : 'lost' })()"
 async function typeSearch(planId) {
   for (let k = 0; k < 3; k++) {
-    const rect = await page.eval("(() => { const i = [...document.querySelectorAll('input')].find(x => (/输入计划名称|回车搜索/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); if (!i) return 'noinput'; const r = i.getBoundingClientRect(); return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }) })()", 15000)
+    // 1.1.67：搜索框先滚进视口并校验命中；被横幅/遮罩盖住时不盲点（JS focus 已经能收键，命中失败只记日志）
+    const rect = await page.eval("(() => { const i = [...document.querySelectorAll('input')].find(x => (/输入计划名称|回车搜索/.test(x.placeholder || '') && !/1-50|计划名称，/.test(x.placeholder || ''))); if (!i) return 'noinput'; try { i.scrollIntoView({ block: 'center' }) } catch (e) {} const r = i.getBoundingClientRect(); const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2); const e = document.elementFromPoint(x, y); const hit = !!e && (e === i || i.contains(e) || e.contains(i)); const cover = hit ? '' : String((e && (e.innerText || e.textContent)) || (e && e.tagName) || 'none').replace(/\\s+/g, ' ').slice(0, 40); return JSON.stringify({ x: x, y: y, hit: hit, cover: cover }) })()", 15000)
     if (rect === "noinput") return "noinput"
     const p = JSON.parse(rect)
     const fo = await page.eval(INPUT_FOCUS, 15000)
     if (fo === "noinput") return "noinput"
-    await mouse(p.x, p.y)
+    if (p.hit === false) logLine('BLOCKED-BY ' + (p.cover || '?') + ' @search-input（改用 JS focus）')
+    else await mouse(p.x, p.y)
     await sleep(180)
     await page.eval(searchFill(""), 15000)
     const v0 = await page.eval(INPUT_VAL, 15000)
@@ -187,6 +237,12 @@ async function searchPlanId(planId) {
     if (r === 'ok' && (await waitJs(uniqRow(planId), 3000))) return
     logLine('SEARCH-MISS ' + planId + ' attempt=' + att + ' type=' + r)
   }
+  // 1.1.68（用户 2026-12-18 批准）：两次都搜不到时，先重载列表再搜一次——成片 SEARCH-MISS 多为列表状态腐坏
+  logLine('SEARCH-RELOAD ' + planId + ' 重载列表后重搜一次')
+  await reloadList()
+  const r3 = await typeSearch(planId)
+  if (r3 === 'ok' && (await waitJs(uniqRow(planId), 3000))) { logLine('SEARCH-RELOAD-OK ' + planId); return }
+  logLine('SEARCH-MISS-FINAL ' + planId + ' type=' + r3)
   throw new Error('搜索该 ID 没有出唯一 1 行: ' + planId)
 }
 async function openDrawer(planId) {
@@ -445,10 +501,11 @@ async function saveMatlib(lib) {
 }
 
 const PLAN_MS = Number(process.env.QC_PLAN_MS || 180000)
-async function scanPlan(plan) {
+async function scanPlan(plan, onlyAccts) {
   const t0 = Date.now()
   const nowS = nowSecF()
   const over = (where) => { if (Date.now() - t0 > PLAN_MS) throw new Error('单条计划超时 ' + Math.round((Date.now() - t0) / 1000) + 's @' + where) }
+  await ensureListReady()
   await searchPlanId(plan.id)
   let pname = plan.name
   try {
@@ -457,10 +514,12 @@ async function scanPlan(plan) {
   } catch (e) {}
   await openDrawer(plan.id)
   const names = await accountTabs()
-  const useNames = ACCT.size ? names.filter((n) => ACCT.has(n)) : names
+  const want = (onlyAccts && onlyAccts.length) ? new Set(onlyAccts) : ACCT
+  const useNames = want.size ? names.filter((n) => want.has(n)) : names
+  if (onlyAccts && onlyAccts.length) logLine('ACCT-FILTER-PARTIAL want=' + onlyAccts.join('|') + ' found=' + useNames.length + '/' + names.length)
   if (ACCT.size) logLine("ACCT-FILTER want=" + [...ACCT].join("|") + " found=" + useNames.length + "/" + names.length)
   if (ACCT.size && !useNames.length) logLine("ACCT-MISS " + [...ACCT].join("|") + " 不在该计划的抖音号列表里")
-  const rec = { planId: plan.id, planName: pname, accounts: [], cand: [], stale: 0, clicked: 0, failed: 0 }
+  const rec = { planId: plan.id, planName: pname, accounts: [], cand: [], stale: 0, clicked: 0, failed: 0, accFail: {} }
   const lib = { planId: plan.id, planName: pname, aavid: aavid, syncedAt: new Date().toISOString(), source: 'material-popup', awemes: [] }
   let selTab = null, bestAdd = 0
   let prevSig = ''
@@ -511,6 +570,7 @@ async function scanPlan(plan) {
         for (const c of cand) if (r.failed.indexOf(c.id) < 0) csv({ planId: plan.id, planName: pname, aweme: n, title: c.title, publishTime: fmt(c.ct) })
         const addCnt = Math.max(0, (r.counter > 0 ? r.counter : 0) - (baseCnt > 0 ? baseCnt : 0))
         logLine('ACCT-SEL ' + n + ' clicked=' + r.clicked + ' counter=' + r.counter + ' added=' + addCnt + ' failed=' + r.failed.length)
+        if (r.failed.length) rec.accFail[n] = r.failed.length
         // 1.1.37：切到「本计划新增勾选最多」的抖音号标签，再点确定（原来取第一个勾上的号）
         if (addCnt > bestAdd) { bestAdd = addCnt; selTab = n }
         selFix.push({ name: n, ids: cand.filter((c) => r.failed.indexOf(c.id) < 0).map((c) => String(c.id)) })
@@ -577,6 +637,54 @@ async function scanPlan(plan) {
   return rec
 }
 
+// 1.1.62：这条计划本轮是否「真补完」；没补完返回原因数组
+function partialReason(r) {
+  const why = []
+  if (r.capHit) why.push('cap')
+  if (r.failed > 0) why.push('failed')
+  if (r.tabFail) why.push('tab')
+  if (!r.capHit && r.cand.length && r.clicked < r.cand.length) why.push('short')
+  if (r.cand.length && !(r.selAfter > 0)) why.push('noselect')
+  return why
+}
+
+// 1.1.62：本轮末尾定向重补（最多 2 遍；一遍一张都没补上就停，不空转）
+async function retryPartials(list, done, stateF) {
+  let cur = list
+  const stuck = []
+  for (let pass = 1; pass <= 2 && cur.length; pass++) {
+    logLine('RETRY-PASS ' + pass + ' plans=' + cur.length + ' ' + cur.map((x) => x.id).join(','))
+    let ready = false
+    try { ready = await ensureListReady() } catch (e) { ready = false }
+    const next = []
+    for (const it of cur) {
+      const accts = it.reasons.indexOf('failed') >= 0 ? it.accts : []
+      try {
+        if (!ready) { try { ready = await ensureListReady() } catch (e) { ready = false } }
+        if (!ready) throw new Error('列表页不可用')
+        const r = await scanPlan({ id: it.id, name: it.name }, accts)
+        const why = partialReason(r)
+        if (!why.length) {
+          if (done.done.indexOf(it.id) < 0) done.done.push(it.id)
+          fs.writeFileSync(stateF, JSON.stringify(done, null, 1))
+          logLine('RETRY-OK ' + it.id + ' clicked=' + r.clicked + ' cand=' + r.cand.length)
+        } else if (r.clicked > 0) {
+          next.push({ id: it.id, name: r.planName || it.name, reasons: why, accts: Object.keys(r.accFail || {}), remain: Math.max(0, r.cand.length - r.clicked) })
+          logLine('RETRY-PARTIAL ' + it.id + ' reasons=' + why.join('+') + ' clicked=' + r.clicked)
+        } else {
+          stuck.push({ id: it.id, name: r.planName || it.name, reasons: why, accts: Object.keys(r.accFail || {}), remain: Math.max(0, r.cand.length - r.clicked) })
+          logLine('RETRY-STUCK ' + it.id + ' reasons=' + why.join('+') + '（这一遍一张没补上，不再空转）')
+        }
+      } catch (e) {
+        logLine('RETRY-ERR ' + it.id + ' ' + String(e.message).slice(0, 120))
+        next.push(it)
+      }
+    }
+    cur = next
+  }
+  return cur.concat(stuck)
+}
+
 async function main() {
   if (mode !== 'scan' && mode !== 'apply' && mode !== 'enum') { logLine('用法: node newmat.mjs scan|apply <aavid> [--days=30] [--max=N] [--plan=ID]'); process.exit(2) }
   if (!aavid) { logLine('缺 aavid'); process.exit(2) }
@@ -596,11 +704,15 @@ async function main() {
     plans = await enumerate()
     plans = plans.filter((p) => p.run !== false)
     let total = await pageTotal()
+    // 1.1.67（用户 2026-12-18）：筛选框点不中也不放弃——枚举全部页 + 本地按行内「投放中」过滤；
+    // 这种模式读到的是全部状态，条数不能和「共 N 条记录」比
+    let localFilter = !filterOk
+    if (localFilter) logLine('FILTER-LOCAL 状态筛选没切成功 → 枚举全部页 + 本地按行内「投放中」过滤 plans=' + plans.length + ' total=' + total)
     logLine('PLANS-RUNNING ' + plans.length + ' total=' + total)
     // 1.1.53（用户 2026-12-16 定：没成功就关标签重载重读；还不行用上次成功的数据库）
     // 1.1.55（用户 2026-12-17 选 1-A：最多重读 1 次）
-    // 没成功 = 读到 0 条，或状态筛选没切到「投放中」（那种只读到第 1 页 10 条）
-    const badNow = () => plans.length === 0 || !filterOk || (total > 0 && plans.length < total)
+    // 没成功 = 读到 0 条，或状态筛选没切到「投放中」且本地过滤也没兜住（那种只读到第 1 页 10 条）
+    const badNow = () => plans.length === 0 || (total > 0 && plans.length < total && !localFilter)
     if (mode === 'enum' && badNow()) {
       for (let att = 1; att <= 1 && badNow(); att++) {
         logLine('LIVE-ENUM-BAD 读到 ' + plans.length + '/total=' + total + ' filter=' + (filterOk ? 'ok' : 'fail') + '，第 ' + att + ' 次重载重读')
@@ -612,7 +724,8 @@ async function main() {
         try { await filterRunning(); filterOk = true } catch (e) {}
         try { plans = (await enumerate()).filter((p) => p.run !== false) } catch (e) { plans = [] }
         total = await pageTotal()
-        logLine('PLANS-RUNNING ' + plans.length + ' total=' + total + ' (retry ' + att + ')')
+        if (!filterOk) localFilter = true
+        logLine('PLANS-RUNNING ' + plans.length + ' total=' + total + ' (retry ' + att + ') localFilter=' + (localFilter ? 1 : 0))
       }
     }
     const enumOk = mode !== 'enum' || !badNow()
@@ -670,15 +783,26 @@ async function main() {
   }
   logLine('PLANS ' + plans.length)
   if (mode === 'enum') { logLine('ENUM-DONE plans=' + plans.length); process.exit(0) }
-  if (plans.length && !(await ensureList())) throw new Error('列表页不可用')
+  if (plans.length && !(await ensureListReady())) throw new Error('列表页不可用')
   let ok = 0; const errs = []
+  const partials = []
   for (const p of plans) {
-    if (done.done.indexOf(p.id) >= 0) { logLine('SKIP ' + p.id); continue }
+    // 1.1.62（用户 2026-12-18）：点名 --plan 时断点不拦；断点只记「真补完」
+    if (!ONE && done.done.indexOf(p.id) >= 0) { logLine('SKIP ' + p.id); continue }
     if (SKIP.has(String(p.id))) { logLine('SKIP-FILE ' + p.id); continue }
     try {
       const r = await scanPlan(p)
       ok++
-      if (mode === 'apply') { done.done.push(p.id); fs.writeFileSync(stateF, JSON.stringify(done, null, 1)) }
+      if (mode === 'apply') {
+        const why = partialReason(r)
+        if (!why.length) {
+          if (done.done.indexOf(p.id) < 0) done.done.push(p.id)
+          fs.writeFileSync(stateF, JSON.stringify(done, null, 1))
+        } else {
+          partials.push({ id: p.id, name: r.planName || p.name, reasons: why, accts: Object.keys(r.accFail || {}), remain: Math.max(0, r.cand.length - r.clicked) })
+          logLine('PARTIAL ' + p.id + ' reasons=' + why.join('+') + ' cand=' + r.cand.length + ' clicked=' + r.clicked + ' failed=' + r.failed + (r.capHit ? ' capHit=1' : ''))
+        }
+      }
       logLine('PLAN ' + p.id + ' accounts=' + r.accounts.length + ' cand=' + r.cand.length + ' clicked=' + r.clicked + ' failed=' + r.failed + ' stale=' + r.stale + ' wl=' + r.cand.filter(isWL).length + ' blk=' + (r.blk || 0) + ' fb=' + (r.fb || 0) + ' ' + (r.ms / 1000).toFixed(1) + 's ' + JSON.stringify(r.accounts.map((a) => a.name + ':' + a.cand)))
       if (r.capHit) logLine('BATCH-REMAIN ' + p.id + ' 本批已到 submit-at=' + SUBMIT_AT + '，如需继续再跑一遍')
     } catch (e) {
@@ -688,8 +812,20 @@ async function main() {
       try { await clickExact('取消'); await closeDrawer() } catch (e2) {}
     }
   }
-  logLine('DONE ok=' + ok + ' err=' + errs.length + ' records=' + CSVF)
+  logLine('DONE ok=' + ok + ' err=' + errs.length + ' partial=' + partials.length + ' records=' + CSVF)
   if (errs.length) logLine('ERRS ' + JSON.stringify(errs))
+  // 1.1.62（用户 2026-12-18）：没补完的计划在本轮末尾定向重补，最多 2 遍，只跑没补完的；不自动再跑全量
+  let need = partials
+  if (mode === 'apply' && partials.length) need = await retryPartials(partials, done, stateF)
+  if (mode === 'apply' && need.length) {
+    for (const it of need) logLine('PARTIAL-NEED ' + it.id + ' ' + (it.name || '') + ' accts=' + (it.accts.length ? it.accts.join(',') : '(全部)') + ' reasons=' + it.reasons.join('+') + ' remain=' + it.remain)
+    try {
+      const pf = path.join(OUT, 'partial-' + aavid + '.json')
+      fs.writeFileSync(pf, JSON.stringify({ aavid, ts: new Date().toISOString(), plans: need }, null, 1))
+      logLine('PARTIAL-FILE ' + pf)
+    } catch (e) {}
+  }
+  logLine('ROUND-DONE ok=' + ok + ' err=' + errs.length + ' 重补补上=' + (partials.length - need.length) + ' 未补完=' + need.length + '（未补完的等指令定点补，不再自动跑全量）')
   process.exit(0)
 }
 await main()

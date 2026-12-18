@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 命令表自动生成（1.1.55）：从 scripts/*.mjs 的 usage 注释行与 *.sh 的「用法：」行抽命令，
+// 命令表自动生成（1.1.55；1.1.65 给 .sh 加 † 并补「本机替代」表）
 // 输出 references/命令表-自动生成.md。只读脚本、只写这一个文件，不碰页面。
 // 用法：node scripts/cmdtable.mjs [--dir=scripts目录] [--out=路径]
 import fs from 'node:fs'
@@ -40,7 +40,7 @@ for (const f of fs.readdirSync(DIR).sort()) {
     const u = s0.replace(/`/g, '\\`').replace(/\|/g, '\\|')
     if (seen.has(u)) continue
     seen.add(u)
-    rows.push('| `' + f + '` | `' + u + '` |')
+    rows.push('| `' + f + (f.endsWith('.sh') ? '` †' : '`') + ' | `' + u + '` |')
   }
 }
 
@@ -54,6 +54,13 @@ const md = [
   '| 脚本 | 用法 |',
   '|---|---|',
   ...rows,
+  ...(rows.length ? ['', '> **† ＝ .sh 调度器，需要 bash。本机（Windows + DSH 0.3.x）没有 bash，带 † 的行不可直接运行**，替代见下表。', ''] : []),
+  '| 原调度器（需 bash） | 本机替代（node 逐条） |',
+  '|---|---|',
+  '| flow.sh | 无一条命令版：按手册 6.4 用 align-add.mjs queue --cmds 打印清单再逐条跑 |',
+  '| align-add-apply.sh | powershell -NoProfile -ExecutionPolicy Bypass -File scripts/align-add-apply.ps1 <表.xlsx> [-Only=2,3] |',
+  '| heartbeat.sh | node scripts/heartbeat.mjs <日志文件> [间隔秒=300] |',
+  '| batch-copy.sh | node scripts/batch-copy.mjs <aavid> <queue.txt> [--auto|--approved=TOKEN|--dry] |',
   '',
 ].join('\n')
 fs.mkdirSync(path.dirname(OUT), { recursive: true })

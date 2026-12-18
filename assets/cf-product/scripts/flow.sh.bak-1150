@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# flow.sh — 一条命令：对齐表 → 加抖音号 → 定点补素材 → 回传表（断点续跑）
+# 用法: bash flow.sh <对齐表.xlsx> [--only=12,19] [--limit=N] [--pair=计划ID:抖音号] [--force] [--aavid=]
+# 环境: QC_WORKDIR QC_CDP_PORT QC_NODE QC_SCRIPTS(插件scripts目录)
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+W="${QC_WORKDIR:-$(pwd)}"
+case "$W" in /[a-zA-Z]/*) W="$(printf '%s' "$W" | sed -E 's#^/([a-zA-Z])/#\1:/#')";; esac
+# 1.1.41（用户 2026-12-16 批准 A）：本机未装系统 node（PATH 里没有），自动在 DSH runtime / 常见安装目录找 node.exe
+find_node(){
+  local c
+  if [ -n "${QC_NODE:-}" ] && [ -x "$QC_NODE" ]; then printf '%s' "$QC_NODE"; return 0; fi
+  for c in \
+    "$HOME"/.dsh/dsh-runtimes/*/dependencies/node/bin/node.exe \
+    /c/Users/*/.dsh/dsh-runtimes/*/dependencies/node/bin/node.exe \
+    "/c/Program Files/nodejs/node.exe" \
+    "/c/Program Files (x86)/nodejs/node.exe"; do
+    [ -x "$c" ] && { printf '%s' "$c"; return 0; }
+  done
+  c="$(command -v node 2>/dev/null || true)"
+  [ -n "$c" ] && { printf '%s' "$c"; return 0; }
+  return 1
+}
+NODE="$(find_node || true)"
+[ -z "$NODE" ] && { echo "ERR 找不到 node：请设置 QC_NODE=<node.exe 全路径> 后重试" >&2; exit 3; }
+S="${QC_SCRIPTS:-C:/Users/admin/Documents/deepseek-harness/default-workspace/plugins/dsh-qianchuan-toolkit/assets/cf-product/scripts}"
+XLSX=""; ONLY=""; LIMIT=""; PAIR=""; FORCE=""; AVID="1860422794525708"
+for a in "$@"; do
+  case "$a" in
+    --only=*) ONLY="${a#*=}" ;;
+    --limit=*) LIMIT="${a#*=}" ;;
+    --pair=*) PAIR="${a#*=}" ;;
+    --aavid=*) AVID="${a#*=}" ;;
+    --force) FORCE=1 ;;
+    --*) ;;
+    *) [ -z "$XLSX" ] && XLSX="$a" ;;
+  esac
+done
+[ -z "$XLSX" ] && { echo "usage: bash flow.sh <xlsx> [--only=..] [--limit=N] [--pair=plan:acct] [--force]"; exit 2; }
+export QC_WORKDIR="$W" QC_CDP_PORT="${QC_CDP_PORT:-9223}" QC_NOCLOSE=1
+TS=$(date +%Y%m%d-%H%M%S)
+LOG="$W/qc/apply/flow-$TS.log"
+REP="$W/align/rep-$TS.json"
+QUEUE="$W/align/apply-queue.tsv"
+mkdir -p "$W/qc/apply/done" "$W/align"
+say(){ echo "$*" | tee -a "$LOG"; }
+say "=== FLOW start $(date -u +%H:%M:%S) table=$XLSX"
+# 1.1.44：先实时枚举一次在投计划（写 align/plans-live-<ts>.json），定点补素材的在投集合以它为准
+say "--- 枚举在投计划"
+if "$NODE" "$S/newmat.mjs" enum "$AVID" >> "$LOG" 2>&1; then
+  say "$(grep -E 'LIVE-ENUM plans=' "$LOG" | tail -1)"
+else
+  say "ENUM fail（回落到 syncedAt 批次判定）"
+fi
+QOUT=$("$NODE" "$S/align-add.mjs" queue "$XLSX" --out="$QUEUE" --json="$REP" ${ONLY:+--only=$ONLY} ${LIMIT:+--limit=$LIMIT} 2>&1)
+printf '%s\n' "$QOUT" | tee -a "$LOG"
+[ -s "$REP" ] || { say "ERR 没拿到判定 JSON $REP"; exit 3; }
+if [ -n "$PAIR" ]; then
+  PID="${PAIR%%:*}"; ACCT="${PAIR#*:}"
+  printf '%s\t%s\t%s\t\t%s\n' "$PID" "$ACCT" "$AVID" "手动指定" > "$QUEUE"
+fi
+n=0; ok=0; skip=0; bad=0
+mapfile -t QLINES < "$QUEUE"
+# 1.1.48（用户 2026-12-16）：同一计划的多个抖音号一次勾完、一次保存，不再一个号开一次编辑页
+declare -A ADD_GROUP=()
+for line in "${QLINES[@]}"; do
+  [ -z "$line" ] && continue
+  plan=$(printf '%s' "$line" | cut -f1); acct=$(printf '%s' "$line" | cut -f2)
+  [ -z "$plan" ] && continue
+  if [ -z "$FORCE" ] && [ -f "$W/qc/apply/done/${plan}__${acct}.done" ]; then continue; fi
+  HAS=$("$NODE" "$HERE/acct-in-plan.mjs" "$W/align/matlib/plan-$plan.json" "$acct")
+  [ "$HAS" = "1" ] && continue
+  if [ -n "${ADD_GROUP[$plan]:-}" ]; then ADD_GROUP[$plan]="${ADD_GROUP[$plan]},$acct"; else ADD_GROUP[$plan]="$acct"; fi
+done
+for plan in "${!ADD_GROUP[@]}"; do
+  names="${ADD_GROUP[$plan]}"
+  cnt=$(printf '%s' "$names" | awk -F, '{print NF}')
+  say "=== ADD 组 plan=$plan 号=$cnt 个: $names"
+  AOUT=$("$NODE" "$HERE/edit-plan.mjs" run "$AVID" "$plan" --names="$names" 2>&1)
+  arc=$?
+  printf '%s\n' "$AOUT" > "$W/qc/apply/edit-${plan}.log"
+  printf '%s\n' "$AOUT" | grep -E "drawer-init|acct-applied|scroll-bottom|save-cands|save-fallback|save-done|ERR" | tee -a "$LOG"
+  # 1.1.48（用户 2026-12-16 定）：只有「保存真的成功、页面跳回列表」（save-done ok=true）才算加号成功
+  if [ "$arc" -eq 0 ] && printf '%s' "$AOUT" | grep -q "save-done.*ok=true"; then say "ADD ok plan=$plan 号=[$names]"; else say "ADD 失败 plan=$plan rc=$arc（见 qc/apply/edit-$plan.log）"; fi
+done
+for line in "${QLINES[@]}"; do
+  [ -z "$line" ] && continue
+  plan=$(printf '%s' "$line" | cut -f1); acct=$(printf '%s' "$line" | cut -f2)
+  aavid=$(printf '%s' "$line" | cut -f3); rows=$(printf '%s' "$line" | cut -f4)
+  name=$(printf '%s' "$line" | cut -f5)
+  [ -z "$plan" ] && continue
+  n=$((n+1))
+  MARK="$W/qc/apply/done/${plan}__${acct}.done"
+  if [ -z "$FORCE" ] && [ -f "$MARK" ]; then say "SKIP $plan $acct (done)"; skip=$((skip+1)); continue; fi
+  say "--- [$n] plan=$plan acct=$acct rows=$rows $name"
+  MLOG="$W/qc/apply/mat-${plan}__${acct}.log"
+  "$NODE" "$S/newmat.mjs" apply "$aavid" --days=30 --plan="$plan" --acct="$acct" --force > "$MLOG" 2>&1
+  rcM=$?
+  grep -E "ACCT-FILTER|ACCT-READ|ACCT-SEL|LIB-SYNC|SUBMIT|DONE " "$MLOG" | tee -a "$LOG"
+  "$NODE" "$S/align-add.mjs" record --plan="$plan" --acct="$acct" --log="$MLOG" --json="$REP" 2>&1 | tee -a "$LOG"
+  if [ "$rcM" -eq 0 ]; then : > "$MARK"; ok=$((ok+1)); else say "MAT rc=$rcM 失败"; bad=$((bad+1)); fi
+done
+OUT="$W/align/定点补素材-回传-$(date +%Y-%m-%d).xlsx"
+"$NODE" "$S/align-add.mjs" back "$REP" --out="$OUT" 2>&1 | tee -a "$LOG"
+say "=== FLOW-DONE 组=$n 成功=$ok 跳过=$skip 失败=$bad"
+say "BACK $OUT"
+say "LOG $LOG"

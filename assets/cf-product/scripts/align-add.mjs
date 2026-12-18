@@ -399,7 +399,7 @@ function finishReport(out, meta) {
     if (!groups.has(k)) {
       groups.set(k, { plan: r.target.id, name: r.target.name, acct: r.target.acct || r.nick, aavid: r.target.aavid || meta.live.aavid, rows: [] })
     }
-    groups.get(k).rows.push({ row: r.row, vid: r.vid, nick: r.nick, st: r.st })
+    groups.get(k).rows.push({ row: r.row, vid: r.vid, nick: r.nick, st: r.st, note: r.note || '' })
   }
   const rowsNeed = [['序号', '目标计划ID', '计划名', '抖音号', '待补条数', '视频ID', '达人', '产品', '状态']]
   let gi = 0
@@ -456,12 +456,18 @@ function judgeResult(g, out, rc, sec) {
   const p = parseNewmat(out)
   let st = '未勾上（卡片在但点不动）'
   let note = 'newmat rc=' + rc + ' sec=' + sec
-  if (p.miss) { st = '需手动：计划里加抖音号'; note = 'ACCT-MISS：该抖音号不在计划 ' + g.plan + ' 的抖音号列表' }
+  // 1.1.67（用户 2026-12-18）：执行级失败不能再写成「素材未就绪」（那是假结论）
+  // 1.1.67 补：抽屉超时/号没匹配，但后面仍读到了 ACCT-READ（cards>=0）→ 说明其实读到了，按真实结果判
+  const notRun = p.planErr || ((p.drawerFail || p.acctFound0) && p.cards < 0)
+  if (p.planErr) { st = '执行失败（搜索不到计划）'; note = 'PLAN-ERR：列表搜不到计划 ' + g.plan + '（' + (p.errLine || 'SEARCH-MISS') + '），本次未执行' }
+  else if (p.cards < 0 && p.drawerFail) { st = '待核（抖音号没读到）'; note = 'WAIT-DRAWER timeout：详情抽屉没打开，未读到任何卡片' }
+  else if (p.cards < 0 && p.acctFound0) { st = '待核（抖音号没读到）'; note = 'ACCT-FILTER found=0：该抖音号没出现在计划 ' + g.plan + ' 的号列表里' }
+  else if (p.miss) { st = '需手动：计划里加抖音号'; note = 'ACCT-MISS：该抖音号不在计划 ' + g.plan + ' 的抖音号列表' }
   else if (p.timeout) { st = '超时'; note = '单条计划超时（' + sec + 's），可关标签重开后重跑' }
   else if (p.cards === 0) { st = '素材未就绪，需手动'; note = '该抖音号 cards=0，平台还没这张素材' }
   else if (p.clicked > 0) { st = '已勾选（待复核）'; note = 'ACCT-SEL clicked=' + p.clicked + ' failed=' + p.failed }
   const planF = path.join(W, 'align', 'matlib', 'plan-' + g.plan + '.json')
-  if (fs.existsSync(planF)) {
+  if (!notRun && fs.existsSync(planF)) {
     const j = loadJson(planF, null)
     if (j) {
       const verified = []
@@ -507,8 +513,14 @@ function parseNewmat(out) {
   const read = s.match(/ACCT-READ\s+(.+?)\s+cards=(\d+)/)
   const sel = s.match(/ACCT-SEL\s+(.+?)\s+clicked=(\d+)\s+counter=(\d+)\s+failed=(\d+)/)
   const timeout = /WAIT-DRAWER timeout|单条计划超时|ETIMEDOUT/i.test(s)
+  // 1.1.67：区分「没执行」与「执行了但没素材」
+  const planErr = /PLAN-ERR/.test(s)
+  const em = s.match(/PLAN-ERR\s+(\d+)\s+([^\r\n]{0,80})/)
+  const errLine = em ? String(em[2]).trim() : ''
+  const drawerFail = /WAIT-DRAWER timeout/.test(s)
+  const acctFound0 = /ACCT-FILTER[^\r\n]*found=0\//.test(s)
   return {
-    miss,
+    miss, planErr, errLine, drawerFail, acctFound0,
     cards: read ? Number(read[2]) : -1,
     clicked: sel ? Number(sel[2]) : -1,
     failed: sel ? Number(sel[4]) : -1,
@@ -516,6 +528,27 @@ function parseNewmat(out) {
     submitted: /SUBMIT \d+/.test(s),
     popupClosed: /POPUP-CLOSED 1/.test(s),
   }
+}
+
+// 1.1.69：一次 newmat 跑多个号时，日志按「ACCT-FILTER want=<号>」分段；record 只解析自己那段
+function sliceAcctLog(s, acct) {
+  const want = String(acct || '').trim()
+  const wantN = normAcct(want)
+  const lines = String(s || '').split(/\r?\n/)
+  let cur = null
+  const out = []
+  for (const ln of lines) {
+    const m = ln.match(/ACCT-FILTER(?:-PARTIAL)?\s+want=(.+?)\s+found=/)
+    if (m) {
+      const nm = String(m[1]).trim()
+      cur = (nm === want || normAcct(nm) === wantN) ? 'self' : 'other'
+      if (cur === 'self') out.push(ln)
+      continue
+    }
+    if (cur === 'other') continue
+    out.push(ln)
+  }
+  return out.join('\n')
 }
 
 async function runApply(input) {
@@ -554,23 +587,62 @@ async function runApply(input) {
   return { groups: groups.length, state: stateF, stat }
 }
 
+// 1.1.68（用户 2026-12-18 批准 B 方案）：判定已唯一确定加号目标的行，执行器要先把号加进计划再补素材
+// 只认两种 note：①'→ 自动加号后补素材'（商品×负责人唯一 / 新达人唯一）②'需先编辑计划加号'（商品×抖音号 命中计划但号不在）
+function grpNeedAdd(g) {
+  return (g.rows || []).some((r) => /自动加号/.test(String(r.note || '')) || /需先编辑计划加号/.test(String(r.note || '')))
+}
 async function runQueue(input) {
   const rep = await runReport(input)
   let groups = rep.groups
   const onlyRows = flag('only') ? new Set(flag('only').split(',').map((x) => Number(x.trim()))) : null
   if (onlyRows) groups = groups.filter((g) => g.rows.some((r) => onlyRows.has(r.row)))
   const limit = Number(flag('limit') || 0)
-  if (limit > 0) groups = groups.slice(0, limit)
+  const gl = groups.filter((g) => g.aavid)
+  // 1.1.69（用户 2026-12-18）：执行单位＝计划。同一计划的号、素材一次做完，绝不重复进出同一条计划
+  const byPlan = new Map()
+  for (const g of gl) {
+    const k = String(g.plan)
+    if (!byPlan.has(k)) byPlan.set(k, { plan: k, aavid: g.aavid, name: g.name || '', accts: [], addAccts: [], rows: [] })
+    const p = byPlan.get(k)
+    if (!p.accts.includes(g.acct)) p.accts.push(g.acct)
+    if (grpNeedAdd(g) && !p.addAccts.includes(g.acct)) p.addAccts.push(g.acct)
+    for (const r of g.rows) if (!p.rows.includes(r.row)) p.rows.push(r.row)
+  }
+  let pl = [...byPlan.values()]
+  if (limit > 0) pl = pl.slice(0, limit)
+  const keep = new Set(pl.map((p) => p.plan))
+  const gl2 = gl.filter((g) => keep.has(String(g.plan)))
   const outF = flag('out') || path.join(W, 'align', 'apply-queue.tsv')
-  const lines = groups.filter((g) => g.aavid).map((g) => [g.plan, g.acct, g.aavid, g.rows.map((r) => r.row).join(','), g.name].join('	'))
+  const planF = flag('plan-out') || path.join(W, 'align', 'apply-queue-plan.tsv')
+  const lines = gl2.map((g) => [g.plan, g.acct, g.aavid, g.rows.map((r) => r.row).join(','), g.name, grpNeedAdd(g) ? '1' : '0'].join('\t'))
+  const planLines = pl.map((p) => [p.plan, p.aavid, p.name, p.accts.join(','), p.addAccts.join(','), p.rows.join(',')].join('\t'))
   fs.mkdirSync(path.dirname(outF), { recursive: true })
-  fs.writeFileSync(outF, lines.join(String.fromCharCode(10)) + (lines.length ? String.fromCharCode(10) : ''), 'utf8')
+  fs.writeFileSync(outF, lines.join('\n') + (lines.length ? '\n' : ''), 'utf8')
+  fs.writeFileSync(planF, planLines.join('\n') + (planLines.length ? '\n' : ''), 'utf8')
   log('QUEUE groups=' + lines.length + ' -> ' + outF)
+  log('QUEUE-PLAN plans=' + planLines.length + ' -> ' + planF)
   log('QUEUE-JSON ' + rep.outJson)
-  return { file: outF, n: lines.length, json: rep.outJson }
+  if (argv.includes('--cmds')) {
+    const days = flag('days') || '30'
+    const nAdd = pl.filter((p) => p.addAccts.length).length
+    log('CMDS 共 ' + pl.length + ' 条计划（其中需先加号 ' + nAdd + ' 条）；一个计划一次做完，按顺序执行，每条前先 gate：')
+    pl.forEach((p, i) => {
+      log('  # [' + (i + 1) + '/' + pl.length + '] plan=' + p.plan + ' 号=' + p.accts.join(',') + (p.addAccts.length ? ' 需先加号=' + p.addAccts.join(',') : ''))
+      log('  node scripts/align-add.mjs gate --step=apply --queue="' + outF + '"')
+      if (p.addAccts.length) {
+        log('  node scripts/edit-plan.mjs run ' + p.aavid + ' ' + p.plan + ' --names="' + p.addAccts.join(',') + '"')
+        log('  # 加完立刻补素材，不等同步（1.1.69 用户拍板：有就是有，没有就是没有，没成功的最后统一重试）')
+      }
+      log('  node scripts/newmat.mjs apply ' + p.aavid + ' --days=' + days + ' --plan=' + p.plan + ' --acct="' + p.accts.join(',') + '" --force')
+      for (const a of p.accts) log('  node scripts/align-add.mjs record --plan=' + p.plan + ' --acct="' + a + '" --log=<上一条 newmat START log=> --json="' + rep.outJson + '"')
+    })
+    log('CMDS-END 共 ' + pl.length + ' 条计划；优先用 align-add-apply.ps1 一次跑完（含末轮统一重试）')
+  }
+  return { file: outF, planFile: planF, n: lines.length, plans: planLines.length, json: rep.outJson }
 }
 
-function runRecord() {
+async function runRecord() {
   const plan = flag('plan'); const acct = flag('acct'); const logF = flag('log'); const repJson = flag('json')
   if (!plan || !logF || !repJson) throw new Error('record 需要 --plan= --acct= --log= --json=')
   const rep = loadJson(repJson, null)
@@ -580,10 +652,24 @@ function runRecord() {
   const g = { plan: String(plan), acct: String(acct), name: (rows[0].target && rows[0].target.name) || '', rows }
   const stateF = flag('state') || path.join(W, 'align', 'align-add-state.json')
   const state = loadJson(stateF, { rows: {} })
-  const jr = judgeResult(g, fs.readFileSync(logF, 'utf8'), 0, 0)
+  // 1.1.69：一次 newmat 跑多个号时日志有多段，只解析自己那段（原来取整份第一个 ACCT-READ/SEL，会串号）
+  const logTxt = sliceAcctLog(fs.readFileSync(logF, 'utf8'), acct)
+  let jr = judgeResult(g, logTxt, 0, 0)
+  // 1.1.69：刚提交完素材库快照可能还没落盘（clicked>0 却复核不到）→ 重读，最多 3 次 x 2 秒
+  for (let k = 1; k <= 3; k++) {
+    if (!(jr.p.clicked > 0) || jr.st === '已添加') break
+    if (!(jr.st === '待补' || jr.st === '素材未就绪，需手动' || jr.st === '已勾选（待复核）')) break
+    await new Promise((r) => setTimeout(r, 2000))
+    const again = judgeResult(g, logTxt, 0, 0)
+    log('RECORD-REREAD ' + k + ' ' + jr.st + ' -> ' + again.st)
+    jr = again
+  }
   stashRows(g, jr.st, jr.note, logF, state, stateF)
   log('RECORD ' + g.plan + ' ' + g.acct + ' => ' + jr.st + ' (' + jr.note + ')')
-  return { st: jr.st, note: jr.note }
+  // 1.1.68：给执行器一个 ASCII 判据（Windows .ps1 不能用中文匹配）
+  const code = jr.st === '已添加' ? 'done' : (jr.st === '素材未就绪，需手动' ? 'nomat' : 'fail')
+  log('RECORD-CODE ' + code)
+  return { st: jr.st, note: jr.note, code }
 }
 
 /* ---------------- back（回传表） ---------------- */
@@ -767,6 +853,26 @@ function runVerify() {
   process.exitCode = missing.length ? 1 : 0
 }
 
+/* ---------------- gate（步骤闸门，1.1.65） ---------------- */
+function runGate() {
+  const step = String(flag("step") || "").trim()
+  const repJson = String(flag("json") || "").trim()
+  const qf = String(flag("queue") || path.join(W, "align", "apply-queue.tsv"))
+  const stf = String(flag("state") || path.join(W, "align", "align-add-state.json"))
+  const chk = (label, f) => (!f ? label + "=未传" : (fs.existsSync(f) && fs.statSync(f).size > 0 ? "" : label + "=" + f + "(缺失或空)"))
+  const need = {
+    report: [["判定JSON", repJson]],
+    queue: [["判定JSON", repJson], ["执行清单", qf]],
+    apply: [["执行清单", qf]],
+    record: [["执行清单", qf], ["状态文件", stf]],
+    back: [["判定JSON", repJson]],
+  }
+  if (!need[step]) { log("GATE-FAIL step=" + (step || "(空)") + " 只支持 report|queue|apply|record|back（R-GATE-STEP）"); process.exitCode = 5; return }
+  const bad = need[step].map(([l, f]) => chk(l, f)).filter(Boolean)
+  if (bad.length) { log("GATE-FAIL step=" + step + " " + bad.join(" ") + "（R-GATE-MISSING：先跑上一步）"); process.exitCode = 5; return }
+  log("GATE-OK step=" + step + " " + need[step].map(([l, f]) => l + "=" + f).join(" "))
+}
+
 /* ---------------- main ---------------- */
 const cmd = argv[0] || ''
 const input = argv[1]
@@ -775,10 +881,11 @@ const USAGE = [
   '  node align-add.mjs report <对齐表.xlsx> [--out=x.xlsx] [--json=x.json] [--live=plans-live.json] [--plans=plans-live.json] [--matlib=DIR] [--sweep-gap-min=120] [--sweep-min-ratio=0.6] [--cache=FILE] [--days=7] [--no-fetch]',
   '  node align-add.mjs plan   <对齐表.xlsx> [--limit=N]',
   '  node align-add.mjs apply  <对齐表.xlsx> [--only=行号,...] [--limit=N] [--days=7] [--dry-run] [--state=FILE]  (需要能 spawn 子进程)',
-  '  bash scripts/align-add-apply.sh <对齐表.xlsx> [--only=行号,...] [--limit=N]  (推荐：不 spawn，沙箱下可跑)',
-  '  node align-add.mjs queue  <对齐表.xlsx> [--only=...] [--limit=N] [--out=align/apply-queue.tsv] [--live=plans-live.json]',
+  '  node align-add.mjs queue  <对齐表.xlsx> --cmds [--only=行号,...] [--limit=N]  (推荐：只打印命令清单，逐条执行；1.1.65；1.1.68 需加号的行多一条 edit-plan)',
+  '  node align-add.mjs queue  <对齐表.xlsx> [--only=...] [--limit=N] [--out=align/apply-queue.tsv] [--plan-out=align/apply-queue-plan.tsv] [--live=plans-live.json]',
+  '  1.1.69：queue 同时出「计划级队列」（一行一条计划，含号列表/需加号列表），执行器按计划进出一次',
   '  说明：本轮只读一次在投；--live= 显式指定快照，不再自己挑最新一份（1.1.56）',
-  '  node align-add.mjs record --plan=ID --acct=抖音号 --log=单次日志 --json=判定.json  (由 align-add-apply.sh 调用)',
+  '  node align-add.mjs record --plan=ID --acct=抖音号 --log=单次日志 --json=判定.json  (照命令清单逐条跑时调用；1.1.65)',
   '  node align-add.mjs back   <判定.json> [--out=回传.xlsx] [--state=FILE] [--matlib=DIR]  (1.1.57 起回传前复核素材库 sel) ',
 '  node align-add.mjs verify --plan=ID --acct=抖音号 --json=判定.json [--matlib=DIR]  (断点自愈：sel 缺失 exit 1 → flow 删断点重跑)',
 '  1.1.57：--only= 行号只解析这几行（E2）；back 对「已添加」行复核素材库 sel（E6）；xlsx 被占用改存 -r2（F10）',
@@ -802,9 +909,11 @@ try {
     if (!input) throw new Error('缺对齐表路径')
     await runQueue(input)
   } else if (cmd === 'record') {
-    runRecord()
+    await runRecord()
   } else if (cmd === 'verify') {
     runVerify()
+  } else if (cmd === 'gate') {
+    runGate()
   } else if (cmd === 'back') {
     if (!input) throw new Error('缺判定 JSON 路径')
     runBack(input)
